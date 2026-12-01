@@ -1,0 +1,67 @@
+dsl: ajd-workflow/v0.2
+id: m2_research_question_intake
+revision: 1
+agent: m2
+realizes: [research_state_management]
+purpose: >
+  연구자가 새 연구질문을 등록하면 승인된 knowledge_cards에서 관련 근거를 먼저 조회하고,
+  Research Question을 저장한 뒤 M1이 실행할 Curation Intent와 초기 안내 리포트를 발행한다.
+
+trigger:
+  phenomenon: research_question_submitted
+  from: researcher
+
+inputs:
+  - question_title
+  - research_question
+  - exploration_context
+
+memory:
+  reads:
+    - knowledge_cards
+    - research_questions
+  writes:
+    - research_questions
+
+steps:
+  - id: inspect_research_question_context
+    kind: decision
+    authority: m2
+    uses:
+      required: [question_title, research_question, exploration_context]
+    produces: [rq_id, matched_cards, matched_card_count, inspection_summary]
+    purpose: >
+      승인된 지식 카드에 대해 결정론적 lexical 검색을 수행해 현재 근거 출발점을 확인하고
+      Research Question 레코드를 저장한다.
+
+  - id: start_research_question_exploration
+    kind: action
+    uses:
+      required: [rq_id, question_title, research_question, exploration_context, matched_card_count, inspection_summary]
+    produces: [intent_id, curation_intent, status]
+    emits:
+      - phenomenon: curation_intent
+        to: [m1]
+      - phenomenon: advice_report
+        to: [researcher]
+    purpose: >
+      M1이 문헌 탐색을 수행할 수 있도록 Curation Intent를 생성·발행하고,
+      연구자에게 현재 보유 근거 요약과 다음 단계를 알린다.
+
+outputs:
+  required:
+    - rq_id
+    - intent_id
+    - matched_card_count
+    - status
+  optional:
+    - inspection_summary
+
+completion:
+  criteria:
+    - submitted_research_question_has_an_initial_knowledge_inspection
+    - curation_intent_is_linked_to_research_question
+
+invariants:
+  - approved_knowledge_is_read_only_during_intake
+  - every_curation_intent_is_traceable_to_research_question

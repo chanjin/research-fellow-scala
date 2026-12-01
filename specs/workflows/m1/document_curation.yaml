@@ -1,0 +1,87 @@
+dsl: ajd-workflow/v0.2
+id: m1_document_curation
+revision: 1
+agent: m1
+realizes: [document_curation]
+purpose: >
+  학술 문서 텍스트에서 최대 3개의 독립적이고 원문 근거가 검증된 후보 지식 카드를 추출한 뒤,
+  연구자의 명시적 승인(Interaction)을 거쳐 승인된 카드만 knowledge_cards.jsonl에 기록하고
+  knowledge_update 현상을 발행한다.
+
+trigger:
+  phenomenon: researcher_curation_request
+  from: researcher
+
+inputs:
+  - document_title
+  - source_kind
+  - source_text
+  - max_cards
+
+memory:
+  reads:
+    - knowledge_cards
+  writes:
+    - knowledge_cards
+
+steps:
+  - id: extract_knowledge_candidates
+    kind: action
+    capability: extract_knowledge_candidates
+    uses:
+      required: [document_title, source_kind, source_text, max_cards]
+    produces: [candidates, raw_llm_output, llm_source]
+    purpose: >
+      선언적 LLM Task(m1_curation.j2)로 후보 지식 초안을 생성하고,
+      Scala 결정론 파서로 구조화 및 원문 발췌 근거를 검증한다.
+
+  - id: submit_curation_decision_request
+    kind: action
+    uses:
+      required: [document_title, candidates]
+    produces: [decision_request_id]
+    emits:
+      - phenomenon: decision_request
+        to: [researcher]
+    purpose: >
+      검증된 후보 카드 목록을 연구자 승인 요청(decision_request) 현상으로 원장에 기록한다.
+
+  - id: review_curation_candidates
+    kind: interaction
+    actor: researcher
+    uses:
+      required: [decision_request_id, candidates]
+    produces: [card_decisions]
+    purpose: >
+      연구자가 각 후보 카드에 대해 승인(approve) 또는 거절(reject) 결정을 내린다.
+
+  - id: commit_approved_knowledge
+    kind: action
+    uses:
+      required: [document_title, source_kind, candidates, card_decisions, decision_request_id]
+    produces: [approved_cards, rejected_count, summary_status]
+    emits:
+      - phenomenon: decision
+        to: [m1, researcher]
+      - phenomenon: knowledge_update
+        to: [m2, researcher]
+    purpose: >
+      승인된 카드만 knowledge_cards.jsonl에 append하고 결정 및 지식 갱신 현상을 발행한다.
+
+outputs:
+  required:
+    - approved_cards
+    - rejected_count
+    - summary_status
+  optional:
+    - decision_request_id
+
+completion:
+  criteria:
+    - researcher_decision_is_recorded
+    - semantic_memory_is_changed_only_after_researcher_approval
+
+invariants:
+  - candidate_is_never_written_to_knowledge_cards_without_approval
+  - evidence_grounding_is_checked_deterministically
+  - raw_llm_output_is_preserved

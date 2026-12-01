@@ -1,0 +1,17 @@
+ajd: ajd-agent/v0.1
+id: m2
+name: M2 Research Advisor
+responsibilities:
+  - id: research_state_management
+    purpose: >
+      연구자의 연구질문을 기존 승인 지식과 대조해 현재 근거 출발점을 정리하고,
+      추가 근거가 필요할 때 M1 Research Curator에게 문헌 탐색 의도(curation_intent)를 위임한다.
+memory:
+  - id: knowledge_cards
+    kind: append_only_jsonl
+    path: knowledge_cards.jsonl
+    access: read_only
+  - id: research_questions
+    kind: sqlite_table
+    path: research_fellow.db
+    access: read_write

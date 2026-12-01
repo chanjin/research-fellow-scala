@@ -1,0 +1,24 @@
+task: ajd-llm-task/v0.1
+id: discover_literature_candidates
+stage: literature_discovery
+description: >
+  Curation Intent의 연구질문과 맥락을 외부 LLM에 전달해 실제 학술 논문 후보를
+  구조화된 JSON 스키마로 탐색한다.
+prompt: prompts/m1_literature_discovery.j2
+inputs:
+  intent_title: intent_title
+  research_question: research_question
+  exploration_context: exploration_context
+  approved_knowledge_summary: approved_knowledge_summary
+  target_paper_count: target_paper_count
+execution:
+  policy_ref: llm_execution_policy.yaml
+  max_attempts: 3
+output:
+  format: json
+  parser: m1_literature_candidates_json
+  validator: verified_literature_json
+  produces:
+    parsed: discovery_result
+    raw: raw_llm_output
+    source: llm_source

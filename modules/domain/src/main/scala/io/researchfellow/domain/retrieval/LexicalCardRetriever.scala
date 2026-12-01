@@ -1,0 +1,65 @@
+package io.researchfellow.domain.retrieval
+
+import io.researchfellow.domain.model.{KnowledgeCard, MatchedKnowledgeHit}
+
+object LexicalCardRetriever:
+  private val StopWords = Set(
+    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "how", "why",
+    "are", "was", "were", "can", "does", "using", "based", "연구", "질문", "관련", "대한", "에서", "으로", "하는", "있는"
+  )
+
+  def search(query: String, cards: List[KnowledgeCard], topK: Int = 5): List[MatchedKnowledgeHit] =
+    val terms = tokenize(query)
+    if terms.isEmpty || cards.isEmpty then Nil
+    else
+      cards
+        .flatMap { card =>
+          val titleTokens = card.title.toLowerCase
+          val labelTokens = card.labels.mkString(" ").toLowerCase
+          val claimTokens = card.claim.toLowerCase
+          val bodyTokens  = (card.evidence.mkString(" ") + " " + card.conditions + " " + card.limits).toLowerCase
+
+          val matched = scala.collection.mutable.ListBuffer.empty[String]
+          var score   = 0
+          for t <- terms do
+            var hit = false
+            if titleTokens.contains(t) then { score += 3; hit = true }
+            if labelTokens.contains(t) then { score += 3; hit = true }
+            if claimTokens.contains(t) then { score += 2; hit = true }
+            if bodyTokens.contains(t) then { score += 1; hit = true }
+            if hit then matched += t
+
+          if score > 0 then
+            Some(
+              MatchedKnowledgeHit(
+                cardId = card.cardId,
+                title = card.title,
+                claim = card.claim,
+                labels = card.labels,
+                score = score,
+                matchedTerms = matched.toList.distinct
+              )
+            )
+          else None
+        }
+        .sortBy(h => (-h.score, h.cardId))
+        .take(topK)
+
+  def formatSummaryForPrompt(hits: List[MatchedKnowledgeHit]): String =
+    if hits.isEmpty then
+      "현재 승인된 지식 카드(knowledge_cards.jsonl) 중 이 연구질문과 직접 일치하는 항목이 아직 없습니다."
+    else
+      hits.zipWithIndex
+        .map { case (h, idx) =>
+          s"${idx + 1}. [${h.cardId}] ${h.title} — ${h.claim} (labels: ${h.labels.mkString(", ")})"
+        }
+        .mkString("\n")
+
+  private def tokenize(text: String): List[String] =
+    text
+      .toLowerCase
+      .split("""[^\p{L}\p{N}_-]+""")
+      .toList
+      .map(_.trim)
+      .filter(t => t.length >= 2 && !StopWords.contains(t))
+      .distinct

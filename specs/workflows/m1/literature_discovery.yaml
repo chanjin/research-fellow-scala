@@ -1,0 +1,78 @@
+dsl: ajd-workflow/v0.2
+id: m1_literature_discovery
+revision: 1
+agent: m1
+realizes: [document_curation]
+purpose: >
+  M2가 발행한 Curation Intent를 바탕으로 외부 LLM(또는 향후 검색 API 프로바이더)을 통해
+  구조화된 JSON 논문 후보를 탐색하고, 연구자가 선택한 논문만 서재함(paper_shelf)에 보존한다.
+
+trigger:
+  phenomenon: curation_intent
+  from: m2
+  condition: ready
+
+inputs:
+  - rq_id
+  - intent_id
+  - intent_title
+  - research_question
+  - exploration_context
+  - approved_knowledge_summary
+  - target_paper_count
+
+memory:
+  reads:
+    - knowledge_cards
+    - paper_shelf
+  writes:
+    - paper_shelf
+
+steps:
+  - id: discover_literature_candidates
+    kind: action
+    capability: discover_literature_candidates
+    uses:
+      required: [intent_title, research_question, exploration_context, approved_knowledge_summary, target_paper_count]
+    produces: [discovery_result, raw_llm_output, llm_source]
+    purpose: >
+      선언적 LLM Task(m1_literature_discovery.j2)로 구조화된 JSON 논문 후보 응답을 요청하고,
+      Scala 결정론 JSON 파서로 스키마·URL·중복을 검증한다.
+
+  - id: review_literature_candidates
+    kind: interaction
+    actor: researcher
+    uses:
+      required: [rq_id, intent_id, discovery_result]
+    produces: [selected_candidate_ids]
+    purpose: >
+      연구자가 후보 논문의 관련도·요약·주의사항을 검토하고 서재함에 보존할 논문만 명시적으로 선택한다.
+
+  - id: preserve_selected_papers
+    kind: action
+    uses:
+      required: [rq_id, intent_id, discovery_result, selected_candidate_ids]
+    produces: [preserved_papers, preserved_count, summary_status]
+    emits:
+      - phenomenon: advice_report
+        to: [researcher, m2]
+    purpose: >
+      연구자가 선택한 논문만 서재함(paper_shelf)에 저장하고 문헌 탐색 결과를 보고한다.
+
+outputs:
+  required:
+    - preserved_papers
+    - preserved_count
+    - summary_status
+  optional:
+    - discovery_result
+
+completion:
+  criteria:
+    - literature_candidates_were_validated_deterministically
+    - paper_shelf_contains_only_researcher_selected_papers
+
+invariants:
+  - unverified_candidates_are_never_preserved_without_researcher_selection
+  - json_schema_and_urls_are_validated_by_deterministic_code
+  - raw_llm_output_is_preserved

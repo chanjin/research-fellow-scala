@@ -1,0 +1,13 @@
+ajd: ajd-agent/v0.1
+id: m1
+name: M1 Research Curator
+responsibilities:
+  - id: document_curation
+    purpose: >
+      학술 문서 원문에서 근거가 확인된 후보 지식 카드를 추출하고,
+      연구자의 명시적 승인 이후에만 정본 semantic memory(knowledge_cards.jsonl)에 반영한다.
+memory:
+  - id: knowledge_cards
+    kind: append_only_jsonl
+    path: knowledge_cards.jsonl
+    approval_required: true

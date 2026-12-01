@@ -1,0 +1,23 @@
+# sbt / JVM / Scala
+target/
+project/target/
+project/project/
+*.class
+*.log
+.bsp/
+.metals/
+.bloop/
+.scala-build/
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# Runtime local data
+data/
+
+# macOS
+.DS_Store
