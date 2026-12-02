@@ -13,7 +13,8 @@ object ExecutionMode:
 final case class OllamaConfig(
     baseUrl: String,
     model: String,
-    timeoutSeconds: Int
+    timeoutSeconds: Int,
+    embeddingModel: String = "nomic-embed-text"
 )
 
 final case class LlmExecutionPolicy(
@@ -59,7 +60,8 @@ object LlmExecutionPolicyLoader:
     val ollama = OllamaConfig(
       baseUrl = YamlHelper.optString(ollamaMap, "base_url").getOrElse("http://localhost:11434"),
       model = YamlHelper.optString(ollamaMap, "model").getOrElse("gemma4:e4b"),
-      timeoutSeconds = YamlHelper.optInt(ollamaMap, "timeout_seconds").getOrElse(120)
+      timeoutSeconds = YamlHelper.optInt(ollamaMap, "timeout_seconds").getOrElse(120),
+      embeddingModel = YamlHelper.optString(ollamaMap, "embedding_model").getOrElse("nomic-embed-text")
     )
 
     val stages = YamlHelper.stringMap(raw, "stages").flatMap { case (k, v) =>

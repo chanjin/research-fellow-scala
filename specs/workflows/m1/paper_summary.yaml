@@ -1,0 +1,63 @@
+dsl: ajd-workflow/v0.2
+id: m1_paper_summary
+revision: 1
+agent: m1
+realizes: [document_curation]
+purpose: >
+  서재함(paper_shelf)의 특정 논문에 대해 질문과 무관한 공통 핵심 요약
+  (연구 배경·문제 의식, 실험 설계/방법론, 핵심 발견, 결론 및 제언, Quick Take 최대 3개)을
+  구조화된 JSON으로 다시 생성해 서재함에 반영한다.
+
+trigger:
+  phenomenon: researcher_paper_summary_request
+  from: researcher
+
+inputs:
+  - paper_id
+  - paper_title
+  - paper_authors
+  - publication_year
+  - venue
+  - source_id
+  - source_text
+
+memory:
+  reads:
+    - paper_shelf
+  writes:
+    - paper_shelf
+
+steps:
+  - id: summarize_paper
+    kind: action
+    capability: summarize_paper
+    uses:
+      required: [paper_title, paper_authors, publication_year, venue, source_id, source_text]
+    produces: [summary_payload, raw_llm_output, llm_source]
+    purpose: >
+      선언적 LLM Task(m1_paper_summary.j2)로 논문의 구조화된 핵심 설명과 Quick Take(최대 3개)를 JSON으로 생성한다.
+
+  - id: apply_paper_summary
+    kind: action
+    uses:
+      required: [paper_id, summary_payload]
+    produces: [updated_paper, summary_status]
+    emits:
+      - phenomenon: advice_report
+        to: [researcher]
+    purpose: >
+      검증된 공통 논문 요약을 서재함(paper_shelf)의 해당 논문에 반영하며,
+      연구질문별 연관 링크(questionLinks)는 그대로 보존한다.
+
+outputs:
+  required:
+    - updated_paper
+    - summary_status
+
+completion:
+  criteria:
+    - paper_common_summary_is_updated_without_modifying_knowledge_cards
+
+invariants:
+  - paper_summary_is_source_intrinsic_and_rq_independent
+  - paper_summary_never_creates_unapproved_knowledge_cards

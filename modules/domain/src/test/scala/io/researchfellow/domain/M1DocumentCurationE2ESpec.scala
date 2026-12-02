@@ -1,7 +1,8 @@
 package io.researchfellow.domain
 
 import io.researchfellow.domain.curation.{M1CandidateParser, ResearchFellowApp}
-import io.researchfellow.domain.model.{CandidateCard, CardDecision}
+import io.researchfellow.domain.memory.KnowledgeCardStore
+import io.researchfellow.domain.model.{CandidateCard, CardDecision, CardTombstone, KnowledgeCard}
 import io.researchfellow.engine.dsl.ExecutionMode
 import io.researchfellow.engine.ledger.RunStatus
 import io.researchfellow.engine.llm.LlmClient
@@ -39,6 +40,7 @@ class M1DocumentCurationE2ESpec extends munit.FunSuite:
     assertEquals(cards.size, 2)
     assertEquals(cards.head.groundedInSource, true)
     assertEquals(cards.head.warnings, Nil)
+    assert(cards.head.sourceExcerpt.contains("Separating declarative YAML workflows"), s"Expected verbatim sourceExcerpt, got: ${cards.head.sourceExcerpt}")
     assertEquals(cards(1).groundedInSource, false)
     assert(cards(1).warnings.nonEmpty)
 
@@ -52,10 +54,12 @@ class M1DocumentCurationE2ESpec extends munit.FunSuite:
       .bootstrap(projectRoot, specsDir, tempData, llmClientOverride = Some(stubLlm))
       .fold(err => fail(s"Bootstrap failed: $err"), identity)
 
-    // 1. Start workflow in external_manual mode -> pauses with rendered Jinja prompt
+    // 1. Register paper on shelf and start workflow in external_manual mode -> pauses with rendered Jinja prompt
+    val shelfPaper = app.registerManualTextToPaperShelf("Scala Engine Paper", "paper", sampleSource)
     val started = app.engine.start(
       "m1_document_curation",
       Map(
+        "paper_id"       -> ujson.Str(shelfPaper.paperId),
         "document_title" -> ujson.Str("Scala Engine Paper"),
         "source_kind"    -> ujson.Str("paper"),
         "source_text"    -> ujson.Str(sampleSource),
@@ -95,6 +99,29 @@ class M1DocumentCurationE2ESpec extends munit.FunSuite:
     val approvedCards = app.cardStore.listActive()
     assertEquals(approvedCards.size, 1)
     assertEquals(approvedCards.head.title, "선언적 YAML과 결정론 Scala 엔진 분리")
+    assert(approvedCards.head.sourceExcerpt.contains("provenance traceability"))
 
     val ledgerTypes = app.ledger.listPhenomena().map(_.phenomenonType).toSet
     assertEquals(ledgerTypes, Set("decision_request", "decision", "knowledge_update"))
+
+  test("KnowledgeCardStore tombstones logically delete cards and tolerate legacy tombstone lines without recordType"):
+    val tempDir = Files.createTempDirectory("rf-tombstone-test-")
+    val jsonl   = tempDir.resolve("knowledge_cards.jsonl")
+    val store   = new KnowledgeCardStore(jsonl)
+
+    val c1 = KnowledgeCard("kc-1", "Card 1", "Claim one here", List("ev1"), List("l1"), "cond", "lim", "Paper", "paper", "run-1", "dr-1", "2026-12-01T00:00:00Z")
+    val c2 = KnowledgeCard("kc-2", "Card 2", "Claim two here", List("ev2"), List("l2"), "cond", "lim", "Paper", "paper", "run-1", "dr-1", "2026-12-01T00:00:00Z")
+    store.appendApproved(List(c1, c2))
+
+    // Normal tombstone (must serialize recordType explicitly)
+    store.appendTombstone(CardTombstone.create("kc-1", "researcher_logical_delete", "2026-12-02T00:00:00Z"))
+    assertEquals(store.listActive().map(_.cardId), List("kc-2"))
+
+    // Simulate legacy tombstone line where uPickle omitted default recordType
+    Files.writeString(
+      jsonl,
+      """{"cardId":"kc-2","reason":"researcher_logical_delete","deletedAt":"2026-12-02T00:01:00Z"}""" + "\n",
+      java.nio.charset.StandardCharsets.UTF_8,
+      java.nio.file.StandardOpenOption.APPEND
+    )
+    assertEquals(store.listActive(), Nil)

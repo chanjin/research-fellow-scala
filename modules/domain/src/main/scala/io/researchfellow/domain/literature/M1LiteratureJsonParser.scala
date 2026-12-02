@@ -101,7 +101,7 @@ class M1LiteratureJsonParser extends LlmOutputParser:
               val citationCount  = optInt(m, "citation_count")
               val citationSource = optStr(m, "citation_source").getOrElse("")
               val relevanceScore = optInt(m, "relevance_score").getOrElse(50).max(0).min(100)
-              val quickTake      = optStr(m, "quick_take").getOrElse("")
+              val quickTake      = parseQuickTakes(m.get("quick_take"))
               val whyRelevant    = optStr(m, "why_relevant").getOrElse("")
               val caution        = optStr(m, "caution").getOrElse("")
 
@@ -140,17 +140,42 @@ class M1LiteratureJsonParser extends LlmOutputParser:
         )
       )
 
+  private def parseQuickTakes(valueOpt: Option[ujson.Value]): String = valueOpt match
+    case Some(ujson.Arr(xs)) =>
+      xs.flatMap(_.strOpt)
+        .map(_.trim.stripPrefix("-").stripPrefix("•").trim)
+        .filter(_.nonEmpty)
+        .take(3)
+        .mkString("\n")
+    case Some(ujson.Str(s)) =>
+      s.replace("\r\n", "\n")
+        .split("\n")
+        .map(_.trim.stripPrefix("-").stripPrefix("•").trim)
+        .filter(_.nonEmpty)
+        .take(3)
+        .mkString("\n")
+    case _ => ""
+
   private def parseAuthors(valueOpt: Option[ujson.Value]): List[String] = valueOpt match
     case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).map(_.trim).filter(_.nonEmpty).toList
     case Some(ujson.Str(s))  => s.split("""[,;]""").map(_.trim).filter(_.nonEmpty).toList
     case _                   => Nil
 
-  private def sanitizeUrl(raw: String, field: String, warnings: scala.collection.mutable.ListBuffer[String]): String =
+  private val MarkdownLinkPattern = """^\[[^\]]*\]\((https?://[^)\s]+)\)$""".r
+
+  private def unwrapUrl(raw: String): String =
     val t = raw.trim
+    t match
+      case MarkdownLinkPattern(inner) => inner.trim
+      case s if s.startsWith("<") && s.endsWith(">") => s.substring(1, s.length - 1).trim
+      case other => other
+
+  private def sanitizeUrl(raw: String, field: String, warnings: scala.collection.mutable.ListBuffer[String]): String =
+    val t = unwrapUrl(raw)
     if t.isEmpty || t.equalsIgnoreCase("null") || t.equalsIgnoreCase("none") || t.equalsIgnoreCase("n/a") then ""
     else
       try
-        val uri = URI.create(t)
+        val uri    = URI.create(t)
         val scheme = Option(uri.getScheme).map(_.toLowerCase).getOrElse("")
         if (scheme == "http" || scheme == "https") && Option(uri.getHost).exists(_.nonEmpty) then t
         else

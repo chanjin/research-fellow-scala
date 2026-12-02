@@ -4,9 +4,11 @@ default: external_manual
 ollama:
   base_url: http://localhost:11434
   model: gemma4:e4b
+  embedding_model: nomic-embed-text
   timeout_seconds: 120
 stages:
   document_curation: external_manual
   literature_discovery: external_manual
+  paper_summary: external_manual
   short_classification: local
   label_generation: local

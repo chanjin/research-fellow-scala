@@ -11,6 +11,7 @@ class PromptRenderer(baseDir: Path):
   private val config: JinjavaConfig = JinjavaConfig
     .newBuilder()
     .withFailOnUnknownTokens(true)
+    .withNestedInterpretationEnabled(false)
     .build()
 
   private val jinjava = new Jinjava(config)

@@ -1,7 +1,8 @@
 package io.researchfellow.server
 
 import io.researchfellow.domain.curation.ResearchFellowApp
-import io.researchfellow.domain.model.{CandidateCard, CardDecision, CardTombstone}
+import io.researchfellow.domain.literature.CitationDate
+import io.researchfellow.domain.model.{CandidateCard, CardDecision, CardTombstone, LabelNormalizer}
 import io.researchfellow.engine.dsl.ExecutionMode
 import io.researchfellow.engine.ledger.LedgerStore
 import upickle.default.*
@@ -11,11 +12,16 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 
 object Main extends cask.MainRoutes:
-  override def host: String = sys.env.getOrElse("HOST", "127.0.0.1")
-  override def port: Int    = sys.env.get("PORT").flatMap(_.toIntOption).getOrElse(8080)
+  private var cliHost: Option[String] = None
+  private var cliPort: Option[Int]    = None
+  private var cliRoot: Option[String] = None
+  private var cliData: Option[String] = None
+
+  override def host: String = cliHost.orElse(sys.env.get("HOST")).getOrElse("127.0.0.1")
+  override def port: Int    = cliPort.orElse(sys.env.get("PORT").flatMap(_.toIntOption)).getOrElse(8080)
 
   private def resolveProjectRoot(): Path =
-    sys.env.get("RESEARCH_FELLOW_ROOT").map(Paths.get(_).toAbsolutePath.normalize()) match
+    cliRoot.orElse(sys.env.get("RESEARCH_FELLOW_ROOT")).map(Paths.get(_).toAbsolutePath.normalize()) match
       case Some(explicit) => explicit
       case None =>
         val cwd = Paths.get(".").toAbsolutePath.normalize()
@@ -25,9 +31,13 @@ object Main extends cask.MainRoutes:
           .find(dir => Files.isRegularFile(dir.resolve("specs/llm_execution_policy.yaml")))
           .getOrElse(cwd)
 
-  private val projectRoot = resolveProjectRoot()
-  private val specsDir    = projectRoot.resolve("specs")
-  private val dataDir     = projectRoot.resolve("data")
+  private lazy val projectRoot: Path = resolveProjectRoot()
+  private lazy val specsDir: Path    = projectRoot.resolve("specs")
+  private lazy val dataDir: Path =
+    cliData
+      .orElse(sys.env.get("RESEARCH_FELLOW_DATA"))
+      .map(Paths.get(_).toAbsolutePath.normalize())
+      .getOrElse(projectRoot.resolve("data"))
 
   private lazy val app: ResearchFellowApp = ResearchFellowApp
     .bootstrap(projectRoot, specsDir, dataDir)
@@ -39,8 +49,9 @@ object Main extends cask.MainRoutes:
   def questionsHome(): cask.Response[String] =
     val rqs     = app.stateStore.listResearchQuestions(50)
     val intents = app.stateStore.listCurationIntents(100)
-    val runs    = app.ledger.listRuns(20)
-    htmlResponse(Views.questionsPage(rqs, intents, runs))
+    val papers  = app.stateStore.listPreservedPapers(200)
+    val runs    = app.ledger.listRuns(30)
+    htmlResponse(Views.questionsPage(rqs, intents, papers, runs))
 
   @cask.post("/questions/start")
   def startResearchQuestion(req: cask.Request): cask.Response[String] =
@@ -66,43 +77,212 @@ object Main extends cask.MainRoutes:
       case Right(run) => cask.Redirect(s"/runs/${run.runId}")
       case Left(err)  => cask.Response(s"Failed to start literature discovery: $err", statusCode = 400)
 
-  // --- Paper Shelf Routes ---
+  // --- Paper Shelf Routes (Paper-first PDF Intake + Citation Lookup + Card Binding) ---
 
   @cask.get("/papers")
-  def papers(): cask.Response[String] =
-    htmlResponse(Views.papersPage(app.stateStore.listPreservedPapers(100)))
+  def papers(notice: String = "", focusPaper: String = ""): cask.Response[String] =
+    val shelfPapers  = app.stateStore.listPreservedPapers(200)
+    val rqs          = app.stateStore.listResearchQuestions(200)
+    val cardsByPaper = app.cardStore.listActive().filter(_.paperId.nonEmpty).groupBy(_.paperId)
+    htmlResponse(
+      Views.papersPage(
+        shelfPapers,
+        rqs,
+        cardsByPaper,
+        Option(notice).filter(_.trim.nonEmpty),
+        Option(focusPaper).filter(_.trim.nonEmpty)
+      )
+    )
+
+  @cask.postForm("/papers/intake-pdf")
+  def intakePdfToShelf(
+      file: cask.FormFile,
+      title_override: String = "",
+      asset_type: String = "paper",
+      shelf_status: String = "reference"
+  ): cask.Response[String] =
+    file.filePath.map(Files.readAllBytes) match
+      case None => cask.Response("업로드된 파일 데이터를 읽지 못했습니다.", statusCode = 400)
+      case Some(bytes) =>
+        app.intakeDocumentToPaperShelf(
+          fileName = file.fileName,
+          content = bytes,
+          titleOverride = title_override,
+          assetType = asset_type,
+          shelfStatus = shelf_status
+        ) match
+          case Left(err) => cask.Response(s"문서 등록 실패: $err", statusCode = 400)
+          case Right(res) =>
+            val msg = java.net.URLEncoder.encode(
+              s"서재함에 등록 완료: ${res.paper.title} (엔진: ${res.document.extractionEngine}, 서지조회: ${res.citation.lookupSource})",
+              StandardCharsets.UTF_8
+            )
+            cask.Redirect(s"/papers?notice=$msg#${res.paper.paperId}")
+
+  @cask.post("/papers/:paperId/update-citation")
+  def updatePaperCitation(paperId: String, req: cask.Request): cask.Response[String] =
+    val form        = parseFormMulti(req.text())
+    val title       = firstParam(form, "title")
+    val authorsRaw  = firstParam(form, "authors")
+    val authors     = authorsRaw.split("""[,;]""").map(_.trim).filter(_.nonEmpty).toList
+    val year        = firstParam(form, "publication_year")
+    val venue       = firstParam(form, "venue")
+    val doi         = firstParam(form, "doi")
+    val sourceId      = firstParam(form, "source_id")
+    val abstractUrl   = firstParam(form, "abstract_url")
+    val fullTextUrl   = firstParam(form, "full_text_url")
+    val shelfStatus   = firstParam(form, "shelf_status", "reference")
+    val citationCount = firstParam(form, "citation_count").trim.toIntOption
+    val checkedAt     = if citationCount.isDefined then CitationDate.currentYearMonth() else ""
+
+    app.stateStore.updatePaperCitation(
+      paperId, title, authors, year, venue, doi, sourceId, abstractUrl, fullTextUrl, shelfStatus, citationCount, checkedAt
+    ) match
+      case None    => cask.Response(s"Paper '$paperId' not found", statusCode = 404)
+      case Some(_) => cask.Redirect(s"/papers?focusPaper=$paperId#$paperId")
+
+  @cask.post("/papers/:paperId/resolve-html")
+  def resolvePaperHtml(paperId: String): cask.Response[String] =
+    app.resolveHtmlUrlForPaper(paperId) match
+      case Left(err) => cask.Response(s"HTML URL 탐색 실패: $err", statusCode = 400)
+      case Right((_, note)) =>
+        val msg = java.net.URLEncoder.encode(note, StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+
+  @cask.post("/papers/:paperId/fetch-html")
+  def fetchPaperHtml(paperId: String): cask.Response[String] =
+    app.fetchHtmlFullTextForPaper(paperId) match
+      case Left(err) => cask.Response(s"HTML 원문 수집 실패: $err", statusCode = 400)
+      case Right(doc) =>
+        val msg = java.net.URLEncoder.encode(
+          s"HTML 원문 수집 완료: ${doc.fileName} (${doc.pages.size}구간 캐시됨)",
+          StandardCharsets.UTF_8
+        )
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+
+  @cask.post("/papers/:paperId/refresh-citation")
+  def refreshPaperCitation(paperId: String): cask.Response[String] =
+    app.refreshPaperCitationCountWithNote(paperId) match
+      case Left(err) => cask.Response(s"인용수 조회 실패: $err", statusCode = 400)
+      case Right((_, note)) =>
+        val msg = java.net.URLEncoder.encode(note, StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+
+  @cask.post("/papers/:paperId/download-pdf")
+  def downloadPaperPdf(paperId: String): cask.Response[String] =
+    app.downloadAndAttachPdf(paperId) match
+      case Left(err) =>
+        val msg = java.net.URLEncoder.encode(s"PDF 다운로드 실패: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+      case Right(updated) =>
+        val msg = java.net.URLEncoder.encode(s"로컬 PDF 저장 및 텍스트 추출 완료: ${updated.paperId}.pdf", StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+
+  @cask.get("/papers/:paperId/local-pdf")
+  def serveLocalPdf(paperId: String): cask.Response[Array[Byte]] =
+    app.stateStore.getPreservedPaper(paperId).map(_.localPdfPath).filter(_.nonEmpty).map(Paths.get(_)) match
+      case Some(path) if Files.isRegularFile(path) =>
+        cask.Response(
+          Files.readAllBytes(path),
+          headers = Seq(
+            "Content-Type"        -> "application/pdf",
+            "Content-Disposition" -> s"""inline; filename="$paperId.pdf""""
+          )
+        )
+      case _ =>
+        cask.Response("Local PDF not found".getBytes(StandardCharsets.UTF_8), statusCode = 404)
+
+  @cask.post("/papers/:paperId/resummarize")
+  def resummarizePaper(paperId: String): cask.Response[String] =
+    app.startPaperResummary(paperId, modeOverride = Some(ExecutionMode.ExternalManual)) match
+      case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+      case Left(err)  => cask.Response(s"논문 요약 재생성 시작 실패: $err", statusCode = 400)
+
+  @cask.post("/papers/:paperId/link-rq")
+  def linkPaperToRq(paperId: String, req: cask.Request): cask.Response[String] =
+    val form        = parseFormMulti(req.text())
+    val rqId        = firstParam(form, "rq_id").trim
+    val whyRelevant = firstParam(form, "why_relevant").trim
+    val score       = firstParam(form, "relevance_score", "85").toIntOption.getOrElse(85)
+    if rqId.isEmpty then cask.Response("연결할 연구질문을 선택하세요.", statusCode = 400)
+    else
+      app.linkPaperToResearchQuestion(paperId, rqId, whyRelevant, score) match
+        case Left(err) => cask.Response(err, statusCode = 404)
+        case Right(_) =>
+          val msg = java.net.URLEncoder.encode("연구질문 연결을 추가했습니다.", StandardCharsets.UTF_8)
+          cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+
+  @cask.postForm("/papers/:paperId/upload-pdf")
+  def uploadPaperPdf(paperId: String, file: cask.FormFile): cask.Response[String] =
+    val bytesOpt = file.filePath.map(Files.readAllBytes)
+    bytesOpt match
+      case None => cask.Response("업로드된 파일 데이터를 읽지 못했습니다.", statusCode = 400)
+      case Some(bytes) =>
+        app.documentExtractor.extract(file.fileName, bytes) match
+          case Left(err) => cask.Response(s"문서 추출 실패: $err", statusCode = 400)
+          case Right(doc) =>
+            app.stateStore.attachExtractedDocument(paperId, doc.documentId, doc.fileName) match
+              case None    => cask.Response(s"Preserved paper '$paperId' not found", statusCode = 404)
+              case Some(_) => cask.Redirect(s"/papers#$paperId")
 
   @cask.post("/papers/:paperId/curate")
-  def curatePreservedPaper(paperId: String): cask.Response[String] =
-    app.stateStore.getPreservedPaper(paperId) match
-      case None => cask.Response(s"Preserved paper '$paperId' not found", statusCode = 404)
-      case Some(paper) =>
-        val textBody = List(
-          Some(s"Title: ${paper.title}"),
-          Option.when(paper.authors.nonEmpty)(s"Authors: ${paper.authors.mkString(", ")}"),
-          Option.when(paper.sourceId.nonEmpty)(s"Source ID: ${paper.sourceId}"),
-          Option.when(paper.abstractOrSummary.nonEmpty)(s"\nAbstract / Summary:\n${paper.abstractOrSummary}"),
-          Option.when(paper.quickTake.nonEmpty)(s"\nQuick Take:\n${paper.quickTake}"),
-          Option.when(paper.caution.nonEmpty)(s"\nCaution:\n${paper.caution}")
-        ).flatten.mkString("\n")
+  def curatePreservedPaper(paperId: String, req: cask.Request): cask.Response[String] =
+    val form     = parseFormMulti(req.text())
+    val maxCards = firstParam(form, "max_cards", "5").toIntOption.getOrElse(5)
+    val mode     = ExecutionMode.fromString(firstParam(form, "execution_mode")).orElse(Some(ExecutionMode.ExternalManual))
+    app.startCurationForPaper(paperId, maxCards = maxCards, modeOverride = mode) match
+      case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+      case Left(err)  => cask.Response(s"Failed to start curation: $err", statusCode = 400)
 
-        val inputs = Map[String, ujson.Value](
-          "document_title" -> ujson.Str(paper.title),
-          "source_kind"    -> ujson.Str("paper"),
-          "source_text"    -> ujson.Str(textBody),
-          "max_cards"      -> ujson.Num(3)
-        )
-        app.engine.start("m1_document_curation", inputs, modeOverride = Some(ExecutionMode.ExternalManual)) match
-          case Right(run) => cask.Redirect(s"/runs/${run.runId}")
-          case Left(err)  => cask.Response(s"Failed to start curation: $err", statusCode = 400)
-
-  // --- Direct M1 Curation Routes ---
+  // --- Direct M1 Curation & PDF Upload Routes (Always Bound to a Paper Shelf Entry) ---
 
   @cask.get("/curation")
   def curationHome(): cask.Response[String] =
-    val runs   = app.ledger.listRuns(20)
-    val health = app.llmClient.checkHealth()
-    htmlResponse(Views.curationHomePage(app, runs, health))
+    val runs         = app.ledger.listRuns(20)
+    val health       = app.llmClient.checkHealth()
+    val docs         = app.documentExtractor.listCachedDocuments(20)
+    val shelf        = app.stateStore.listPreservedPapers(100)
+    val cardsByPaper = app.cardStore.listActive().filter(_.paperId.nonEmpty).groupBy(_.paperId)
+    htmlResponse(Views.curationHomePage(app, runs, docs, shelf, cardsByPaper, health))
+
+  @cask.postForm("/curation/upload")
+  def uploadAndCurate(
+      file: cask.FormFile,
+      document_title: String = "",
+      source_kind: String = "paper",
+      max_cards: String = "5",
+      execution_mode: String = "external_manual"
+  ): cask.Response[String] =
+    file.filePath.map(Files.readAllBytes) match
+      case None => cask.Response("업로드된 파일 데이터를 읽지 못했습니다.", statusCode = 400)
+      case Some(bytes) =>
+        val assetType = if source_kind.trim == "paper" || source_kind.trim == "preprint" then "paper" else "research_note"
+        app.intakeDocumentToPaperShelf(file.fileName, bytes, titleOverride = document_title, assetType = assetType) match
+          case Left(err) => cask.Response(s"문서 추출/서지등록 실패: $err", statusCode = 400)
+          case Right(intake) =>
+            val maxC = max_cards.toIntOption.getOrElse(5)
+            val mode = ExecutionMode.fromString(execution_mode)
+            app.startCurationForPaper(intake.paper.paperId, maxCards = maxC, modeOverride = mode) match
+              case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+              case Left(err)  => cask.Response(s"Failed to start curation: $err", statusCode = 400)
+
+  @cask.post("/documents/:documentId/curate")
+  def curateCachedDocument(documentId: String): cask.Response[String] =
+    val boundPaperOpt = app.stateStore.listPreservedPapers(200).find(_.extractedDocumentId.contains(documentId))
+    boundPaperOpt match
+      case Some(paper) =>
+        app.startCurationForPaper(paper.paperId, maxCards = 5, modeOverride = Some(ExecutionMode.ExternalManual)) match
+          case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+          case Left(err)  => cask.Response(s"Failed to start curation: $err", statusCode = 400)
+      case None =>
+        app.documentExtractor.loadCachedById(documentId) match
+          case None => cask.Response(s"Cached document '$documentId' not found", statusCode = 404)
+          case Some(doc) =>
+            val paper = app.registerManualTextToPaperShelf(doc.title, "paper", doc.pages.headOption.map(_.text).getOrElse(""))
+            app.stateStore.attachExtractedDocument(paper.paperId, doc.documentId, doc.fileName)
+            app.startCurationForPaper(paper.paperId, maxCards = 5, modeOverride = Some(ExecutionMode.ExternalManual)) match
+              case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+              case Left(err)  => cask.Response(s"Failed to start curation: $err", statusCode = 400)
 
   @cask.post("/runs/start")
   def startRun(req: cask.Request): cask.Response[String] =
@@ -110,17 +290,11 @@ object Main extends cask.MainRoutes:
     val title        = firstParam(form, "document_title").trim
     val sourceKind   = firstParam(form, "source_kind", "paper").trim
     val sourceText   = firstParam(form, "source_text").trim
-    val maxCards     = firstParam(form, "max_cards", "3").toIntOption.getOrElse(3)
+    val maxCards     = firstParam(form, "max_cards", "5").toIntOption.getOrElse(5)
     val modeOverride = ExecutionMode.fromString(firstParam(form, "execution_mode"))
 
-    val inputs = Map[String, ujson.Value](
-      "document_title" -> ujson.Str(title),
-      "source_kind"    -> ujson.Str(sourceKind),
-      "source_text"    -> ujson.Str(sourceText),
-      "max_cards"      -> ujson.Num(maxCards)
-    )
-
-    app.engine.start("m1_document_curation", inputs, modeOverride) match
+    val paper = app.registerManualTextToPaperShelf(title, sourceKind, sourceText)
+    app.startCurationForPaper(paper.paperId, maxCards = maxCards, modeOverride = modeOverride, sourceTextOverride = Some(sourceText)) match
       case Right(run) => cask.Redirect(s"/runs/${run.runId}")
       case Left(err)  => cask.Response(s"Failed to start workflow: $err", statusCode = 400)
 
@@ -173,15 +347,70 @@ object Main extends cask.MainRoutes:
   // --- Knowledge, Ledger & Specs Routes ---
 
   @cask.get("/knowledge")
-  def knowledge(): cask.Response[String] =
-    val cards     = app.cardStore.listActive()
-    val phenomena = app.ledger.listPhenomena(100)
-    htmlResponse(Views.knowledgeAndLedgerPage(cards, phenomena))
+  def knowledge(
+      paperId: String = "",
+      label: String = "",
+      labels: String = "",
+      `match`: String = "and",
+      notice: String = ""
+  ): cask.Response[String] =
+    val filterPaper = Option(paperId).map(_.trim).filter(_.nonEmpty)
+    val selectedLabels =
+      (labels.split(",").toList ++ List(label))
+        .map(LabelNormalizer.normalize)
+        .filter(_.nonEmpty)
+        .distinct
+    val matchMode = if `match`.equalsIgnoreCase("or") then "or" else "and"
+
+    val allCards = app.cardStore.listActive()
+    val labelCounts = allCards
+      .flatMap(_.labels)
+      .groupBy(_.toLowerCase)
+      .values
+      .map(group => group.head -> group.size)
+      .toList
+      .sortBy { case (lbl, cnt) => (-cnt, lbl.toLowerCase) }
+
+    val filtered = allCards
+      .filter(c => filterPaper.forall(pid => c.paperId == pid))
+      .filter { c =>
+        if selectedLabels.isEmpty then true
+        else if matchMode == "or" then selectedLabels.exists(sel => c.labels.exists(_.equalsIgnoreCase(sel)))
+        else selectedLabels.forall(sel => c.labels.exists(_.equalsIgnoreCase(sel)))
+      }
+
+    htmlResponse(
+      Views.knowledgePage(
+        filtered,
+        allCards.size,
+        labelCounts,
+        filterPaper,
+        selectedLabels,
+        matchMode,
+        Option(notice).filter(_.trim.nonEmpty)
+      )
+    )
+
+  @cask.post("/knowledge/merge-labels")
+  def mergeLabels(req: cask.Request): cask.Response[String] =
+    val form        = parseFormMulti(req.text())
+    val fromLabels  = form.getOrElse("from_label", Nil)
+    val targetLabel = firstParam(form, "target_label")
+    app.mergeLabels(fromLabels, targetLabel) match
+      case Left(err) => cask.Response(err, statusCode = 400)
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge?notice=$enc")
+
+  @cask.get("/ledger")
+  def ledgerPage(): cask.Response[String] =
+    val phenomena = app.ledger.listPhenomena(150)
+    htmlResponse(Views.ledgerPage(phenomena))
 
   @cask.post("/cards/:cardId/delete")
   def deleteCard(cardId: String): cask.Response[String] =
     app.cardStore.appendTombstone(
-      CardTombstone(cardId = cardId, reason = "researcher_logical_delete", deletedAt = LedgerStore.nowIso())
+      CardTombstone.create(cardId = cardId, reason = "researcher_logical_delete", deletedAt = LedgerStore.nowIso())
     )
     cask.Redirect("/knowledge")
 
@@ -211,6 +440,10 @@ object Main extends cask.MainRoutes:
   @cask.get("/api/papers")
   def apiPapers(): cask.Response[String] =
     jsonResponse(writeJs(app.stateStore.listPreservedPapers(100)))
+
+  @cask.get("/api/documents")
+  def apiDocuments(): cask.Response[String] =
+    jsonResponse(writeJs(app.documentExtractor.listCachedDocuments(50)))
 
   @cask.get("/api/cards")
   def apiCards(): cask.Response[String] =
@@ -255,9 +488,21 @@ object Main extends cask.MainRoutes:
   initialize()
 
   override def main(args: Array[String]): Unit =
+    parseCliArgs(args)
     super.main(args)
-    println(s"[Research Fellow Scala 3] Server running at http://$host:$port (root=$projectRoot)")
+    println(s"[Research Fellow Scala 3] Server running at http://$host:$port")
+    println(s"[Research Fellow Scala 3] root=$projectRoot | data=$dataDir")
     println("[Research Fellow Scala 3] Press Ctrl+C to stop.")
     val latch = new java.util.concurrent.CountDownLatch(1)
     Runtime.getRuntime.addShutdownHook(new Thread(() => latch.countDown()))
     latch.await()
+
+  private def parseCliArgs(args: Array[String]): Unit =
+    var i = 0
+    while i < args.length do
+      args(i) match
+        case "--host" if i + 1 < args.length => cliHost = Some(args(i + 1)); i += 2
+        case "--port" if i + 1 < args.length => cliPort = args(i + 1).toIntOption; i += 2
+        case "--root" if i + 1 < args.length => cliRoot = Some(args(i + 1)); i += 2
+        case "--data" if i + 1 < args.length => cliData = Some(args(i + 1)); i += 2
+        case _                               => i += 1

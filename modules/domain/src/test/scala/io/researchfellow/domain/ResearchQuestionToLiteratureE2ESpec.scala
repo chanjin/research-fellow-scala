@@ -1,7 +1,8 @@
 package io.researchfellow.domain
 
 import io.researchfellow.domain.curation.ResearchFellowApp
-import io.researchfellow.domain.literature.M1LiteratureJsonParser
+import io.researchfellow.domain.documents.{ExtractedDocument, InferredBibliographicMetadata}
+import io.researchfellow.domain.literature.{CitationLookupService, M1LiteratureJsonParser, ResolvedCitation}
 import io.researchfellow.domain.model.{KnowledgeCard, LiteratureDiscoveryResult}
 import io.researchfellow.engine.dsl.ExecutionMode
 import io.researchfellow.engine.ledger.RunStatus
@@ -75,14 +76,43 @@ class ResearchQuestionToLiteratureE2ESpec extends munit.FunSuite:
     assertEquals(result.papers(1).abstractUrl, "") // invalid URL cleared deterministically
     assert(result.papers(1).warnings.exists(_.contains("abstract_url")))
 
+  test("M1LiteratureJsonParser unwraps Markdown-linkified URLs copied from web LLM UIs"):
+    val mdLinkJson =
+      """{
+        |  "search_summary": "마크다운 링크 테스트",
+        |  "papers": [
+        |    {
+        |      "title": "Markdown Link Paper",
+        |      "authors": ["Test Author"],
+        |      "publication_year": "2025",
+        |      "abstract_url": "[https://arxiv.org/abs/2505.06120](https://arxiv.org/abs/2505.06120)",
+        |      "pdf_url": "<https://arxiv.org/pdf/2505.06120>",
+        |      "landing_url": "[arXiv](https://arxiv.org/abs/2505.06120)",
+        |      "abstract_or_summary": "요약 텍스트입니다.",
+        |      "relevance_score": 91
+        |    }
+        |  ]
+        |}""".stripMargin
+    val parser = new M1LiteratureJsonParser()
+    val res    = parser.parseDiscoveryJson(mdLinkJson).fold(err => fail(err), identity)
+    val p      = res.papers.head
+    assertEquals(p.abstractUrl, "https://arxiv.org/abs/2505.06120")
+    assertEquals(p.pdfUrl, "https://arxiv.org/pdf/2505.06120")
+    assertEquals(p.landingUrl, "https://arxiv.org/abs/2505.06120")
+    assertEquals(p.warnings, Nil)
+
   test("Full closed-loop E2E: Seed card -> M2 RQ intake -> M1 JSON literature discovery -> Paper Shelf"):
     val tempData = Files.createTempDirectory("rf-scala-rq-lit-")
     val stubLlm = new LlmClient:
       override def generate(prompt: String, modelOverride: Option[String]): Either[String, String] = Left("unused")
       override def checkHealth(): Either[String, String]                                         = Right("stub")
 
+    val stubCitation = new CitationLookupService:
+      override def resolve(doc: ExtractedDocument, inferred: InferredBibliographicMetadata): ResolvedCitation =
+        ResolvedCitation(inferred.title, inferred.authors, inferred.publicationYear, "", "", "", doc.documentId, "", "", None, "", "inferred_from_pdf")
+
     val app = ResearchFellowApp
-      .bootstrap(projectRoot, specsDir, tempData, llmClientOverride = Some(stubLlm))
+      .bootstrap(projectRoot, specsDir, tempData, llmClientOverride = Some(stubLlm), citationLookupOverride = Some(stubCitation), autoDownloadPdfs = false)
       .fold(err => fail(s"Bootstrap failed: $err"), identity)
 
     // 0. Seed one approved knowledge card so M2 lexical lookup finds it
@@ -154,6 +184,8 @@ class ResearchQuestionToLiteratureE2ESpec extends munit.FunSuite:
     val preserved = app.stateStore.listPreservedPapers()
     assertEquals(preserved.size, 1)
     assertEquals(preserved.head.title, "StateFlow: Enhancing LLM Task-Solving through State-Driven Workflows")
+    assert(preserved.head.citationCheckedAt.matches("""\d{2}\.\d{2}"""), s"Expected YY.MM date, got ${preserved.head.citationCheckedAt}")
+    assertEquals(app.stateStore.listResearchQuestions().head.status, "explored")
 
     val ledgerTypes = app.ledger.listPhenomena().map(_.phenomenonType).toSet
     assert(ledgerTypes.contains("curation_intent"))

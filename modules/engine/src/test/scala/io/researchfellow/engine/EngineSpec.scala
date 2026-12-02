@@ -10,8 +10,9 @@ class EngineSpec extends munit.FunSuite:
 
   test("AJD Workflow DSL v0.2 loader parses and validates all shipped workflows"):
     val workflows = List(
-      "specs/workflows/m1/document_curation.yaml"      -> "m1_document_curation",
-      "specs/workflows/m1/literature_discovery.yaml"   -> "m1_literature_discovery",
+      "specs/workflows/m1/document_curation.yaml"        -> "m1_document_curation",
+      "specs/workflows/m1/literature_discovery.yaml"     -> "m1_literature_discovery",
+      "specs/workflows/m1/paper_summary.yaml"            -> "m1_paper_summary",
       "specs/workflows/m2/research_question_intake.yaml" -> "m2_research_question_intake"
     )
     for (relPath, expectedId) <- workflows do
@@ -65,3 +66,22 @@ class EngineSpec extends munit.FunSuite:
       Map("max_cards" -> ujson.Num(3))
     )
     assert(missing.isLeft, "Expected unknown token failure when required template vars are omitted")
+
+  test("PromptRenderer does not re-interpret Jinja/LaTeX braces inside source_text variable values"):
+    val renderer = new PromptRenderer(projectRoot)
+    val trickyPaperText =
+      """Prompt template from paper: {{ Tool Definition }} and {{ Formatting Instruction }}
+        |{{ Example: Find the current price of Legendary Wand. }} and {{ ... }} and {% if foo %}bar{% endif %}""".stripMargin
+
+    val rendered = renderer.renderFile(
+      "prompts/m1_curation.j2",
+      Map(
+        "max_cards"      -> ujson.Num(3),
+        "document_title" -> ujson.Str("Agent Prompt Paper"),
+        "source_kind"    -> ujson.Str("paper"),
+        "source_text"    -> ujson.Str(trickyPaperText)
+      )
+    )
+    assert(rendered.isRight, s"Expected literal rendering without nested interpretation, got: $rendered")
+    assert(rendered.toOption.get.contains("{{ Tool Definition }}"))
+    assert(rendered.toOption.get.contains("{{ Example: Find the current price of Legendary Wand. }}"))

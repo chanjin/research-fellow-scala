@@ -2,7 +2,7 @@ task: ajd-llm-task/v0.1
 id: extract_knowledge_candidates
 stage: document_curation
 description: >
-  문서 원문에서 연구자 검토용 후보 지식 카드(최대 3장)를 평문 라벨 형식으로 추출한다.
+  문서 원문에서 연구자 검토용 후보 지식 카드(최대 5장)를 평문 라벨 형식으로 추출한다.
 prompt: prompts/m1_curation.j2
 inputs:
   document_title: document_title

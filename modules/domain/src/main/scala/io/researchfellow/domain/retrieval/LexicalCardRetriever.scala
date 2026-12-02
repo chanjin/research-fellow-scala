@@ -8,7 +8,7 @@ object LexicalCardRetriever:
     "are", "was", "were", "can", "does", "using", "based", "연구", "질문", "관련", "대한", "에서", "으로", "하는", "있는"
   )
 
-  def search(query: String, cards: List[KnowledgeCard], topK: Int = 5): List[MatchedKnowledgeHit] =
+  def search(query: String, cards: List[KnowledgeCard], topK: Int = 10): List[MatchedKnowledgeHit] =
     val terms = tokenize(query)
     if terms.isEmpty || cards.isEmpty then Nil
     else
@@ -36,8 +36,9 @@ object LexicalCardRetriever:
                 title = card.title,
                 claim = card.claim,
                 labels = card.labels,
-                score = score,
-                matchedTerms = matched.toList.distinct
+                score = score.toDouble,
+                matchedTerms = matched.toList.distinct,
+                method = "lexical"
               )
             )
           else None
@@ -51,7 +52,8 @@ object LexicalCardRetriever:
     else
       hits.zipWithIndex
         .map { case (h, idx) =>
-          s"${idx + 1}. [${h.cardId}] ${h.title} — ${h.claim} (labels: ${h.labels.mkString(", ")})"
+          val scoreStr = f"${h.score}%.2f"
+          s"${idx + 1}. [${h.cardId}] ${h.title} — ${h.claim} (labels: ${h.labels.mkString(", ")}; retrieval=${h.method}, score=$scoreStr)"
         }
         .mkString("\n")
 

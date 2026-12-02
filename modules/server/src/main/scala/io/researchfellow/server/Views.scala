@@ -1,6 +1,8 @@
 package io.researchfellow.server
 
 import io.researchfellow.domain.curation.ResearchFellowApp
+import io.researchfellow.domain.documents.{ArxivHtmlResolver, ExtractedDocument}
+import io.researchfellow.domain.literature.{CitationDate, CitationIdentifiers}
 import io.researchfellow.domain.model.*
 import io.researchfellow.engine.ledger.{PhenomenonRecord, RunStatus, WorkflowRunRecord}
 import scalatags.Text.all.*
@@ -116,7 +118,8 @@ object Views:
               navLink("/papers", "서재함", activeNav == "papers"),
               navLink("/curation", "M1 큐레이션", activeNav == "curation"),
               navLink("/inbox", "대기함", activeNav == "inbox"),
-              navLink("/knowledge", "승인 지식 · 원장", activeNav == "knowledge"),
+              navLink("/knowledge", "승인 지식", activeNav == "knowledge"),
+              navLink("/ledger", "원장 로그", activeNav == "ledger"),
               navLink("/specs", "YAML 명세", activeNav == "specs")
             )
           )
@@ -129,14 +132,28 @@ object Views:
   private def navLink(hrefUrl: String, label: String, active: Boolean): Frag =
     a(href := hrefUrl, cls := (if active then "nav-link active" else "nav-link"))(label)
 
-  // --- 1. Research Questions & Literature Discovery Page (Primary Entry) ---
+  // --- 1. Research Questions & Literature Discovery Page (Active vs Explored History) ---
 
   def questionsPage(
       rqs: List[ResearchQuestionRecord],
       intents: List[CurationIntentRecord],
+      preservedPapers: List[PreservedPaper],
       recentRuns: List[WorkflowRunRecord]
   ): String =
     val intentsByRq = intents.groupBy(_.rqId)
+    val papersByRq  = preservedPapers.filter(_.rqId.nonEmpty).groupBy(_.rqId)
+    val completedDiscoveryRqIds = recentRuns
+      .filter(r => r.workflowId == "m1_literature_discovery" && r.status == RunStatus.Completed)
+      .flatMap(_.context.get("rq_id").map(_.str))
+      .toSet
+
+    def isExplored(rq: ResearchQuestionRecord): Boolean =
+      rq.status == "explored" ||
+        papersByRq.getOrElse(rq.rqId, Nil).nonEmpty ||
+        completedDiscoveryRqIds.contains(rq.rqId) ||
+        intentsByRq.getOrElse(rq.rqId, Nil).exists(_.status == "completed")
+
+    val (exploredRqs, activeRqs) = rqs.partition(isExplored)
 
     layout(
       "연구질문 · 문헌탐색",
@@ -174,64 +191,83 @@ object Views:
             )
           )
         ),
-        section(cls := "card")(
-          h2(s"2. 등록된 연구질문 & 문헌 탐색 시작 (${rqs.size})"),
-          p(cls := "muted")("발행된 Curation Intent에서 외부 LLM(JSON) 기반 M1 문헌 탐색을 바로 시작할 수 있습니다."),
-          if rqs.isEmpty then
-            p(cls := "muted")("아직 등록된 연구질문이 없습니다. 왼쪽에서 '샘플 연구질문 채우기'로 첫 흐름을 시작해 보세요.")
-          else
-            div(cls := "stack-sm")(
-              rqs.map { rq =>
-                val linkedIntents = intentsByRq.getOrElse(rq.rqId, Nil)
-                div(cls := "kcard")(
-                  div(cls := "run-item-top")(
-                    strong(rq.title),
-                    span(cls := "pill pill-info")(s"기존 승인 지식 ${rq.matchedCardIds.size}건 매칭")
-                  ),
-                  p(rq.question),
-                  div(cls := "meta")(code(rq.rqId), " · ", rq.createdAt.take(19).replace("T", " ")),
-                  if linkedIntents.nonEmpty then
-                    div(cls := "stack-sm", style := "margin-top:10px;")(
-                      linkedIntents.map { intent =>
-                        form(method := "post", action := s"/intents/${intent.intentId}/discover", cls := "intent-bar")(
-                          div(
-                            span(cls := "pill pill-ok")("curation_intent"),
-                            " ",
-                            code(intent.intentId)
-                          ),
-                          div(cls := "intent-controls")(
-                            select(name := "target_paper_count", cls := "select-sm")(
-                              option(value := "8", selected := true)("목표 8편"),
-                              option(value := "5")("목표 5편"),
-                              option(value := "12")("목표 12편")
-                            ),
-                            button(`type` := "submit", cls := "btn-primary-sm")("M1 외부 LLM 문헌 탐색(JSON) 시작 →")
+        div(cls := "stack")(
+          section(cls := "card")(
+            h2(s"2. 문헌 탐색 대기 중인 연구질문 (${activeRqs.size})"),
+            p(cls := "muted")("아직 문헌 탐색을 수행하지 않은 연구질문입니다. 탐색을 완료하면 아래 이력으로 자동 이동합니다."),
+            if activeRqs.isEmpty then
+              p(cls := "muted")("탐색 대기 중인 연구질문이 없습니다. 왼쪽에서 새 연구질문을 등록해 보세요.")
+            else
+              div(cls := "stack-sm alt-list")(
+                activeRqs.map { rq =>
+                  val linkedIntents = intentsByRq.getOrElse(rq.rqId, Nil)
+                  div(cls := "kcard alt-item")(
+                    div(cls := "run-item-top")(
+                      strong(rq.title),
+                      span(cls := "pill pill-info")(s"기존 승인 지식 ${rq.matchedCardIds.size}건 매칭")
+                    ),
+                    p(rq.question),
+                    div(cls := "meta")(code(rq.rqId), " · ", rq.createdAt.take(19).replace("T", " ")),
+                    if linkedIntents.nonEmpty then
+                      div(cls := "stack-sm", style := "margin-top:10px;")(
+                        linkedIntents.map { intent =>
+                          form(method := "post", action := s"/intents/${intent.intentId}/discover", cls := "intent-bar")(
+                            div(span(cls := "pill pill-ok")("curation_intent"), " ", code(intent.intentId)),
+                            div(cls := "intent-controls")(
+                              select(name := "target_paper_count", cls := "select-sm")(
+                                option(value := "12", selected := true)("기본 12편 (100+인용 다수 시 최대 20편)"),
+                                option(value := "8")("기본 8편 (100+인용 다수 시 최대 20편)"),
+                                option(value := "20")("최대 20편 탐색")
+                              ),
+                              button(`type` := "submit", cls := "btn-primary-sm")("M1 외부 LLM 문헌 탐색(JSON) 시작 →")
+                            )
                           )
-                        )
-                      }
-                    )
-                  else frag()
-                )
-              }
-            ),
-          if recentRuns.nonEmpty then
-            div(style := "margin-top:20px;")(
-              h3("최근 워크플로우 실행"),
-              div(cls := "stack-sm")(
-                recentRuns.take(6).map { r =>
-                  val title = r.context.get("intent_title")
-                    .orElse(r.context.get("question_title"))
-                    .orElse(r.context.get("document_title"))
-                    .map(_.str)
-                    .getOrElse(r.workflowId)
-                  a(href := s"/runs/${r.runId}", cls := "run-item")(
-                    div(cls := "run-item-top")(strong(title), statusPill(r.status)),
-                    div(cls := "meta")(code(r.workflowId), " · ", code(r.runId), " · step: ", code(r.currentStepId))
+                        }
+                      )
+                    else frag()
                   )
                 }
               )
-            )
-          else frag()
+          ),
+          section(cls := "card")(
+            h2(s"3. 문헌 탐색 완료 이력 (${exploredRqs.size})"),
+            if exploredRqs.isEmpty then p(cls := "muted")("아직 문헌 탐색을 완료한 연구질문이 없습니다.")
+            else
+              div(cls := "stack-sm alt-list")(
+                exploredRqs.map { rq =>
+                  val rqPapers      = papersByRq.getOrElse(rq.rqId, Nil)
+                  val linkedIntents = intentsByRq.getOrElse(rq.rqId, Nil)
+                  div(cls := "kcard alt-item")(
+                    div(cls := "run-item-top")(
+                      strong(rq.title),
+                      span(cls := "pill pill-ok")(s"✓ 탐색 완료 · 서재함 ${rqPapers.size}편")
+                    ),
+                    p(cls := "muted")(rq.question),
+                    div(cls := "paper-footer")(
+                      div(cls := "meta")(code(rq.rqId), " · ", rq.createdAt.take(10)),
+                      div(cls := "links-row")(
+                        a(href := "/papers", cls := "btn-ghost")("서재함 논문 보기 →"),
+                        linkedIntents.headOption.map { intent =>
+                          tag("details")(cls := "inline-ask")(
+                            tag("summary")(cls := "btn-ghost")("+ 추가 탐색할까요?"),
+                            form(method := "post", action := s"/intents/${intent.intentId}/discover", cls := "ask-confirm-box")(
+                              span(cls := "meta")("이미 문헌 탐색을 수행한 질문입니다. 후속 문헌을 추가로 탐색할까요?"),
+                              div(cls := "intent-controls", style := "margin-top:6px;")(
+                                select(name := "target_paper_count", cls := "select-sm")(
+                                  option(value := "12", selected := true)("추가 12편 (최대 20편)"),
+                                  option(value := "20")("추가 20편")
+                                ),
+                                button(`type` := "submit", cls := "btn-primary-sm")("네, 추가 문헌 탐색 실행")
+                              )
+                            )
+                          )
+                        }
+                      )
+                    )
+                  )
+                }
+              )
+          )
         )
       ),
       tag("script")(
@@ -245,64 +281,305 @@ object Views:
       )
     )
 
-  // --- 2. Paper Shelf Page ---
+  // --- 2. Paper Shelf Page (Grouped by Research Question + Common vs RQ-Specific Sections) ---
 
-  def papersPage(papers: List[PreservedPaper]): String =
-    layout(
-      "서재함 (Paper Shelf)",
-      "papers",
-      section(cls := "card")(
-        div(cls := "card-header")(
-          h2(s"서재함 · 연구자가 선택한 논문 (${papers.size})"),
-          a(href := "/", cls := "btn-ghost")("+ 새 연구질문 / 문헌 탐색")
-        ),
-        p(cls := "muted")("문헌 탐색 후보 중 연구자가 명시적으로 선택한 논문만 보존됩니다. 원하는 논문에서 바로 M1 큐레이션(지식 카드 추출)을 실행할 수 있습니다."),
-        if papers.isEmpty then p(cls := "muted")("아직 서재함에 보존된 논문이 없습니다. 먼저 '연구질문 · 문헌탐색' 탭에서 문헌을 탐색하고 논문을 선택해 보세요.")
+  def papersPage(
+      papers: List[PreservedPaper],
+      rqs: List[ResearchQuestionRecord],
+      cardsByPaper: Map[String, List[KnowledgeCard]],
+      notice: Option[String],
+      focusPaperId: Option[String]
+  ): String =
+    val rqById = rqs.map(r => r.rqId -> r).toMap
+
+    // Group papers by Research Question (M:N: one paper can appear in multiple RQ groups!)
+    val rqGroups: List[(String, String, List[PreservedPaper])] =
+      val linkedRqIds =
+        (rqs.map(_.rqId) ++ papers.flatMap(_.effectiveQuestionLinks.map(_.rqId))).distinct
+      linkedRqIds.flatMap { rqId =>
+        val matching = papers.filter(_.effectiveQuestionLinks.exists(_.rqId == rqId))
+        if matching.isEmpty then None
         else
-          div(cls := "stack")(
-            papers.map { p =>
-              div(cls := "kcard")(
-                div(cls := "run-item-top")(
-                  div(
-                    strong(p.title),
-                    " ",
-                    if p.publicationYear.nonEmpty then span(cls := "pill pill-muted")(p.publicationYear) else frag(),
-                    " ",
-                    span(cls := "pill pill-info")(s"관련도 ${p.relevanceScore}")
+          val title = rqById.get(rqId).map(_.title)
+            .orElse(matching.flatMap(_.effectiveQuestionLinks).find(_.rqId == rqId).map(_.rqTitle).filter(_.nonEmpty))
+            .getOrElse(rqId)
+          Some((rqId, title, matching))
+      }
+
+    val unlinkedPapers = papers.filter(_.effectiveQuestionLinks.isEmpty)
+
+    def renderPaperCard(p: PreservedPaper, activeGroupRqId: Option[String]): Frag =
+      val boundCards = cardsByPaper.getOrElse(p.paperId, Nil)
+      val links      = p.effectiveQuestionLinks
+      val showInlineNotice = focusPaperId.contains(p.paperId) && notice.isDefined
+      val cardDomId  = activeGroupRqId.map(rid => s"${p.paperId}-$rid").getOrElse(p.paperId)
+
+      div(id := p.paperId, attr("data-card-id") := cardDomId, cls := "kcard alt-item")(
+        if showInlineNotice then
+          div(cls := "alert alert-info", style := "margin-bottom:10px;")(notice.get)
+        else frag(),
+        // --- COMMON SECTION (RQ-Independent Paper Information) ---
+        div(cls := "run-item-top")(
+          div(
+            if p.shelfStatus == "core" then span(cls := "pill pill-warn")("CORE") else frag(),
+            " ",
+            strong(cls := "card-title-lg")(p.title),
+            " ",
+            if p.publicationYear.nonEmpty then span(cls := "pill pill-muted")(p.publicationYear) else frag(),
+            " ",
+            renderCitationBadge(p.citationCount, p.citationCheckedAt, p.preservedAt),
+            " ",
+            span(cls := "pill pill-muted")(shortSourceLabel(p.citationLookupSource)),
+            if links.size > 1 then span(cls := "pill pill-info", style := "margin-left:4px;")(s"질문 ${links.size}개 연결") else frag()
+          ),
+          code(p.paperId)
+        ),
+        div(cls := "meta")(
+          if p.authors.nonEmpty then s"Authors: ${p.authors.mkString(", ")}" else "Authors: -",
+          if p.venue.nonEmpty then s" · Venue: ${p.venue}" else "",
+          if p.doi.nonEmpty then s" · DOI: ${p.doi}" else "",
+          if p.sourceId.nonEmpty && p.sourceId != s"DOI:${p.doi}" then s" · ${p.sourceId}" else "",
+          p.citationCount.map(c => s" · ${if p.citationSource.nonEmpty then p.citationSource else "citations"}: $c").getOrElse("")
+        ),
+        div(cls := "paper-common-section")(
+          div(cls := "section-tag")("공통 논문 정보 (질문 무관)"),
+          div(cls := "meta-block")(
+            renderQuickTakeBlock(p.quickTake),
+            if p.abstractOrSummary.nonEmpty then
+              div(cls := "paper-summary-body")(
+                strong("논문 핵심 설명:"),
+                div(cls := "summary-paragraphs")(p.abstractOrSummary)
+              )
+            else frag(),
+            if p.caution.nonEmpty then scalatags.Text.all.p(strong("참고/주의: "), p.caution) else frag()
+          )
+        ),
+        // --- RQ-SPECIFIC SECTION (M:N Question Links) ---
+        div(cls := "paper-rq-section")(
+          div(cls := "run-item-top")(
+            div(cls := "section-tag-rq")(s"연구질문별 연관 정보 (${links.size})"),
+            if rqs.nonEmpty then
+              tag("details")(cls := "inline-ask")(
+                tag("summary")(cls := "meta", style := "cursor:pointer;font-weight:600;")("+ 다른 연구질문 연결"),
+                form(method := "post", action := s"/papers/${p.paperId}/link-rq", cls := "ask-confirm-box stack-sm")(
+                  select(name := "rq_id", required := true)(
+                    rqs.map(rq => option(value := rq.rqId)(rq.title))
                   ),
-                  code(p.paperId)
-                ),
-                div(cls := "meta")(
-                  if p.authors.nonEmpty then s"Authors: ${p.authors.mkString(", ")}" else "Authors: -",
-                  if p.sourceId.nonEmpty then s" · ${p.sourceId}" else "",
-                  p.citationCount.map(c => s" · citations: $c (${p.citationSource})").getOrElse("")
-                ),
-                div(cls := "meta-block", style := "margin-top:8px;")(
-                  if p.quickTake.nonEmpty then scalatags.Text.all.p(strong("핵심 기여: "), p.quickTake) else frag(),
-                  if p.whyRelevant.nonEmpty then scalatags.Text.all.p(strong("관련 이유: "), p.whyRelevant) else frag(),
-                  if p.abstractOrSummary.nonEmpty then scalatags.Text.all.p(strong("초록/요약: "), p.abstractOrSummary) else frag(),
-                  if p.caution.nonEmpty then scalatags.Text.all.p(strong("주의사항: "), p.caution) else frag()
-                ),
-                div(cls := "paper-footer")(
-                  div(cls := "links-row")(
-                    if p.abstractUrl.nonEmpty then a(href := p.abstractUrl, target := "_blank", cls := "btn-ghost")("Abstract ↗") else frag(),
-                    if p.pdfUrl.nonEmpty then a(href := p.pdfUrl, target := "_blank", cls := "btn-ghost")("PDF ↗") else frag(),
-                    if p.landingUrl.nonEmpty && p.landingUrl != p.abstractUrl then a(href := p.landingUrl, target := "_blank", cls := "btn-ghost")("Landing ↗") else frag()
+                  input(`type` := "text", name := "why_relevant", placeholder := "이 연구질문과 관련된 이유 (선택)"),
+                  button(`type` := "submit", cls := "btn-primary-sm")("질문 연결 저장")
+                )
+              )
+            else frag()
+          ),
+          if links.isEmpty then
+            div(cls := "meta")("연결된 연구질문이 아직 없습니다. 위 '+ 다른 연구질문 연결'로 연결할 수 있습니다.")
+          else
+            div(cls := "stack-sm")(
+              links.map { link =>
+                val resolvedRqTitle = rqById.get(link.rqId).map(_.title)
+                  .orElse(Option(link.rqTitle).filter(_.nonEmpty))
+                  .getOrElse(link.rqId)
+                val isCurrentGroup = activeGroupRqId.contains(link.rqId)
+                div(cls := (if isCurrentGroup then "rq-link-box rq-link-box-active" else "rq-link-box"))(
+                  div(cls := "run-item-top")(
+                    strong(s"Q. $resolvedRqTitle"),
+                    span(cls := "pill pill-info")(s"관련도 ${link.relevanceScore}")
                   ),
-                  form(method := "post", action := s"/papers/${p.paperId}/curate")(
-                    button(`type` := "submit", cls := "btn-primary-sm")("이 논문으로 M1 큐레이션 실행 →")
+                  if link.whyRelevant.nonEmpty then
+                    scalatags.Text.all.p(style := "margin:4px 0 0 0;font-size:0.92rem;")(link.whyRelevant)
+                  else
+                    div(cls := "meta")("관련 이유 미기입")
+                )
+              }
+            )
+        ),
+        if boundCards.nonEmpty then
+          div(cls := "bound-cards-box")(
+            div(cls := "run-item-top")(
+              span(cls := "pill pill-ok")(s"연결된 승인 지식 카드 ${boundCards.size}건"),
+              a(href := s"/knowledge?paperId=${p.paperId}", cls := "meta")("이 논문의 카드만 보기 →")
+            ),
+            ul(cls := "warn-list", style := "margin-top:6px;")(
+              boundCards.map(c => li(code(c.cardId), " ", strong(c.title)))
+            )
+          )
+        else
+          div(cls := "meta", style := "margin-top:6px;")("아직 이 논문에 연결된 승인 지식 카드가 없습니다."),
+        tag("details")(style := "margin-top:8px;")(
+          tag("summary")(cls := "meta", style := "cursor:pointer;")("서지 / Citation · 인용수 수정"),
+          form(method := "post", action := s"/papers/${p.paperId}/update-citation", cls := "stack-sm", style := "margin-top:8px;")(
+            div(cls := "row-3")(
+              div(cls := "field")(label("제목"), input(`type` := "text", name := "title", value := p.title)),
+              div(cls := "field")(label("저자 (쉼표 구분)"), input(`type` := "text", name := "authors", value := p.authors.mkString(", "))),
+              div(cls := "field")(label("연도"), input(`type` := "text", name := "publication_year", value := p.publicationYear))
+            ),
+            div(cls := "row-3")(
+              div(cls := "field")(label("학회/저널 (Venue)"), input(`type` := "text", name := "venue", value := p.venue)),
+              div(cls := "field")(label("DOI"), input(`type` := "text", name := "doi", value := p.doi)),
+              div(cls := "field")(label("인용수 (직접 입력 가능)"), input(`type` := "text", name := "citation_count", value := p.citationCount.map(_.toString).getOrElse(""), placeholder := "예: 19"))
+            ),
+            div(cls := "row-3")(
+              div(cls := "field")(label("Abstract URL"), input(`type` := "text", name := "abstract_url", value := p.abstractUrl)),
+              div(cls := "field")(label("Full Text URL (HTML 우선)"), input(`type` := "text", name := "full_text_url", value := p.fullTextUrl, placeholder := "https://arxiv.org/html/...")),
+              div(cls := "field")(
+                label("서재함 분류"),
+                select(name := "shelf_status")(
+                  option(value := "reference", selected := (p.shelfStatus != "core"))("reference"),
+                  option(value := "core", selected := (p.shelfStatus == "core"))("core")
+                )
+              )
+            ),
+            input(`type` := "hidden", name := "source_id", value := p.sourceId),
+            div(button(`type` := "submit", cls := "btn-ghost")("Citation 저장"))
+          )
+        ),
+        div(cls := "paper-footer")(
+          div(cls := "links-row")(
+            if p.localPdfPath.nonEmpty then a(href := s"/papers/${p.paperId}/local-pdf", target := "_blank", cls := "btn-ghost")("로컬 PDF 열기 ↗") else frag(),
+            if p.fullTextUrl.nonEmpty then a(href := p.fullTextUrl, target := "_blank", cls := "btn-ghost")(
+              if p.fullTextUrl.toLowerCase.contains("/html/") || !p.fullTextUrl.toLowerCase.endsWith(".pdf") then "HTML 원문 ↗" else "Full Text ↗"
+            ) else frag(),
+            if p.abstractUrl.nonEmpty then a(href := p.abstractUrl, target := "_blank", cls := "btn-ghost")("Abstract ↗") else frag(),
+            if p.pdfUrl.nonEmpty then a(href := p.pdfUrl, target := "_blank", cls := "btn-ghost")("외부 PDF ↗") else frag(),
+            if p.landingUrl.nonEmpty && p.landingUrl != p.abstractUrl then a(href := p.landingUrl, target := "_blank", cls := "btn-ghost")("Landing ↗") else frag(),
+            p.extractedDocumentId.map(docId => span(cls := "pill pill-ok")(s"✓ 원문 추출됨 ($docId)"))
+          ),
+          div(cls := "links-row")(
+            form(method := "post", action := s"/papers/${p.paperId}/refresh-citation")(
+              button(`type` := "submit", cls := "btn-ghost")("인용수 조회")
+            ),
+            form(method := "post", action := s"/papers/${p.paperId}/resummarize")(
+              button(`type` := "submit", cls := "btn-ghost")("논문 요약 다시 만들기")
+            ),
+            if !ArxivHtmlResolver.isHtmlUrl(p.fullTextUrl) && CitationIdentifiers.extractArxivId(s"${p.sourceId} ${p.abstractUrl} ${p.pdfUrl}").isDefined then
+              form(method := "post", action := s"/papers/${p.paperId}/resolve-html")(
+                button(`type` := "submit", cls := "btn-ghost")("arXiv HTML 찾기")
+              )
+            else frag(),
+            if p.localPdfPath.isEmpty && p.pdfUrl.nonEmpty then
+              form(method := "post", action := s"/papers/${p.paperId}/download-pdf")(
+                button(`type` := "submit", cls := "btn-ghost")("PDF 자동 다운로드")
+              )
+            else frag(),
+            if p.extractedDocumentId.isEmpty && ArxivHtmlResolver.isHtmlUrl(p.fullTextUrl) then
+              form(method := "post", action := s"/papers/${p.paperId}/fetch-html")(
+                button(`type` := "submit", cls := "btn-ghost")("HTML 원문 수집")
+              )
+            else frag(),
+            if p.extractedDocumentId.isEmpty then
+              form(method := "post", action := s"/papers/${p.paperId}/upload-pdf", enctype := "multipart/form-data", cls := "links-row")(
+                input(`type` := "file", name := "file", accept := ".pdf,.txt,.md", required := true, cls := "file-input-sm"),
+                button(`type` := "submit", cls := "btn-ghost")("PDF 연결")
+              )
+            else frag(),
+            if boundCards.nonEmpty then
+              tag("details")(cls := "inline-ask")(
+                tag("summary")(cls := "btn-ghost")(s"✓ 추출 완료 (${boundCards.size}장) · 추가 추출?"),
+                form(method := "post", action := s"/papers/${p.paperId}/curate", cls := "ask-confirm-box")(
+                  span(cls := "meta")("이 논문에서 이미 지식카드가 추출되었습니다. 추가로 지식카드를 더 추출할까요?"),
+                  div(style := "margin-top:6px;")(
+                    button(`type` := "submit", cls := "btn-primary-sm")("네, 추가로 지식카드 추출 (최대 5장)")
                   )
                 )
               )
-            }
+            else
+              form(method := "post", action := s"/papers/${p.paperId}/curate")(
+                button(`type` := "submit", cls := "btn-primary-sm")(
+                  if p.extractedDocumentId.isDefined then "연결된 원문으로 M1 지식카드 추출 →"
+                  else "이 논문(초록)으로 M1 지식카드 추출 →"
+                )
+              )
+          )
+        )
+      )
+
+    layout(
+      "서재함 (Paper Shelf)",
+      "papers",
+      div(cls := "stack")(
+        notice.map(n => div(cls := "alert alert-ok")(n)),
+        section(cls := "card")(
+          div(cls := "card-header")(
+            h2("1. PDF / 논문 등록 → Citation 자동 조회 → 서재함 추가"),
+            span(cls := "pill pill-info")("Crossref · OpenAlex · arXiv · PDFBox 3")
+          ),
+          p(cls := "muted")(
+            "PDF가 들어오면 원문 텍스트 추출 후 ",
+            strong("DOI / arXiv ID / 제목으로 Citation 서지 정보를 자동 조회해 먼저 서재함 논문을 생성"),
+            "합니다. 등록 자체는 지식카드를 만들지 않으며, 이후 아래 논문 카드에서 M1 지식카드 추출로 연결합니다."
+          ),
+          form(method := "post", action := "/papers/intake-pdf", enctype := "multipart/form-data", cls := "stack")(
+            div(cls := "row-3")(
+              div(cls := "field")(
+                label(`for` := "shelf_pdf_file")("논문 파일 (.pdf, .txt, .md)"),
+                input(id := "shelf_pdf_file", name := "file", `type` := "file", accept := ".pdf,.txt,.md", required := true)
+              ),
+              div(cls := "field")(
+                label(`for` := "shelf_title_override")("제목 지정 (비우면 Citation 조회값 사용)"),
+                input(id := "shelf_title_override", name := "title_override", `type` := "text", placeholder := "자동 Citation 조회")
+              ),
+              div(cls := "field")(
+                label(`for` := "shelf_status")("서재함 분류"),
+                select(id := "shelf_status", name := "shelf_status")(
+                  option(value := "reference", selected := true)("참고 문헌 (reference)"),
+                  option(value := "core")("핵심 문헌 (core)")
+                )
+              )
+            ),
+            div(cls := "actions")(
+              button(`type` := "submit", cls := "btn-primary")("PDF 추출 · Citation 조회 후 서재함에 등록 →")
+            )
+          )
+        ),
+        if papers.isEmpty then
+          section(cls := "card")(
+            h2("2. 서재함 논문 목록 (0)"),
+            p(cls := "muted")("아직 서재함에 등록된 논문이 없습니다. 위에서 PDF를 올리거나 '연구질문 · 문헌탐색' 탭에서 논문을 선택해 보세요.")
+          )
+        else
+          div(cls := "stack")(
+            rqGroups.map { case (rqId, rqTitle, groupPapers) =>
+              section(cls := "card")(
+                div(cls := "card-header")(
+                  div(
+                    span(cls := "pill pill-info")("연구질문 그룹"),
+                    " ",
+                    h2(style := "display:inline;margin-left:6px;")(s"$rqTitle (${groupPapers.size}편)")
+                  ),
+                  code(rqId)
+                ),
+                div(cls := "stack alt-list")(
+                  groupPapers.map(p => renderPaperCard(p, activeGroupRqId = Some(rqId)))
+                )
+              )
+            },
+            if unlinkedPapers.nonEmpty then
+              section(cls := "card")(
+                div(cls := "card-header")(
+                  h2(s"공통 / 연구질문 미연결 논문 (${unlinkedPapers.size}편)"),
+                  a(href := "/", cls := "btn-ghost")("+ 새 연구질문 등록")
+                ),
+                div(cls := "stack alt-list")(
+                  unlinkedPapers.map(p => renderPaperCard(p, activeGroupRqId = None))
+                )
+              )
+            else frag()
           )
       )
     )
 
-  // --- 3. Direct M1 Curation Page ---
+  // --- 3. Direct M1 Curation & PDF Upload Page ---
 
-  def curationHomePage(app: ResearchFellowApp, runs: List[WorkflowRunRecord], ollamaStatus: Either[String, String]): String =
+  def curationHomePage(
+      app: ResearchFellowApp,
+      runs: List[WorkflowRunRecord],
+      cachedDocs: List[ExtractedDocument],
+      shelfPapers: List[PreservedPaper],
+      cardsByPaper: Map[String, List[KnowledgeCard]],
+      ollamaStatus: Either[String, String]
+  ): String =
     val curationRuns = runs.filter(_.workflowId == "m1_document_curation")
+    val (alreadyCuratedPapers, pendingPapers) = shelfPapers.partition(p => cardsByPaper.getOrElse(p.paperId, Nil).nonEmpty)
     val statusBadge = ollamaStatus match
       case Right(msg) => span(cls := "pill pill-ok")(s"● $msg")
       case Left(_)    => span(cls := "pill pill-muted")("○ Ollama 미연결 (external_manual 모드 사용 가능)")
@@ -311,73 +588,187 @@ object Views:
       "M1 문서 큐레이션",
       "curation",
       div(cls := "grid-2")(
-        section(cls := "card")(
-          div(cls := "card-header")(
-            h2("M1 문서 큐레이션 실행"),
-            statusBadge
-          ),
-          p(cls := "muted")(
-            "선언적 워크플로우(",
-            code("m1_document_curation"),
-            ")와 LLM Task(",
-            code("extract_knowledge_candidates"),
-            ")를 Scala 결정론 엔진으로 실행합니다."
-          ),
-          form(method := "post", action := "/runs/start", cls := "stack")(
-            div(cls := "field")(
-              label(`for` := "document_title")("문서 제목"),
-              input(id := "document_title", name := "document_title", `type` := "text", required := true, placeholder := "논문 또는 노트 제목을 입력하세요")
+        div(cls := "stack")(
+          section(cls := "card")(
+            div(cls := "card-header")(
+              h2(s"1. 지식카드 미추출 서재함 논문 (${pendingPapers.size})"),
+              a(href := "/papers", cls := "btn-ghost")("서재함 관리 →")
             ),
-            div(cls := "row-3")(
-              div(cls := "field")(
-                label(`for` := "source_kind")("문서 유형"),
-                select(id := "source_kind", name := "source_kind")(
-                  option(value := "paper")("paper"),
-                  option(value := "preprint")("preprint"),
-                  option(value := "technical_note")("technical_note")
-                )
+            p(cls := "muted")("모든 승인 지식 카드는 서재함 논문(paper_id + Citation)에 바인딩됩니다. 추출이 끝난 논문은 아래 완료 이력으로 이동합니다."),
+            if pendingPapers.isEmpty then
+              p(cls := "muted")("미추출 대기 중인 논문이 없습니다.")
+            else
+              div(cls := "stack-sm alt-list")(
+                pendingPapers.take(8).map { p =>
+                  div(cls := "intent-bar alt-item")(
+                    div(
+                      strong(p.title),
+                      " ",
+                      code(p.paperId),
+                      if p.extractedDocumentId.isDefined then span(cls := "pill pill-ok", style := "margin-left:6px;")("원문 연결됨") else frag()
+                    ),
+                    form(method := "post", action := s"/papers/${p.paperId}/curate")(
+                      button(`type` := "submit", cls := "btn-primary-sm")("지식카드 추출 (최대 5장) →")
+                    )
+                  )
+                }
               ),
-              div(cls := "field")(
-                label(`for` := "max_cards")("최대 카드 수"),
-                select(id := "max_cards", name := "max_cards")(
-                  option(value := "3", selected := true)("3"),
-                  option(value := "2")("2"),
-                  option(value := "1")("1")
-                )
-              ),
-              div(cls := "field")(
-                label(`for` := "execution_mode")("LLM 실행 모드"),
-                select(id := "execution_mode", name := "execution_mode")(
-                  option(value := "external_manual", selected := true)("external_manual (프롬프트 복사/붙여넣기)"),
-                  option(value := "local")(s"local (Ollama: ${app.policy.ollama.model})")
+            if alreadyCuratedPapers.nonEmpty then
+              tag("details")(style := "margin-top:14px;")(
+                tag("summary")(cls := "meta", style := "cursor:pointer;font-weight:600;")(
+                  s"✓ 이미 지식카드 추출 완료된 논문 (${alreadyCuratedPapers.size}편) — 추가 추출이 필요하면 펼치기"
+                ),
+                div(cls := "stack-sm alt-list", style := "margin-top:10px;")(
+                  alreadyCuratedPapers.map { p =>
+                    val cnt = cardsByPaper.getOrElse(p.paperId, Nil).size
+                    div(cls := "intent-bar alt-item")(
+                      div(
+                        strong(p.title),
+                        " ",
+                        span(cls := "pill pill-ok")(s"카드 ${cnt}장 완료")
+                      ),
+                      form(method := "post", action := s"/papers/${p.paperId}/curate")(
+                        button(`type` := "submit", cls := "btn-ghost")("+ 추가로 추출하기")
+                      )
+                    )
+                  }
                 )
               )
+            else frag()
+          ),
+          section(cls := "card")(
+            div(cls := "card-header")(
+              h2("2. PDF / TXT / MD 업로드 (Citation 조회·서재함 등록 후 실행)"),
+              span(cls := "pill pill-info")("pdftotext + PDFBox 3 + Crossref")
             ),
-            div(cls := "field")(
-              div(cls := "field-row")(
-                label(`for` := "source_text")("원문 텍스트"),
-                button(`type` := "button", cls := "btn-ghost", onclick := "fillSampleDocument()")("샘플 논문 텍스트 채우기")
+            p(cls := "muted")(
+              "로컬 PDF/TXT/MD에서 원문을 결정론적으로 추출·캐시(",
+              code("data/extracted_documents/"),
+              ")한 뒤 바로 ",
+              code("m1_document_curation"),
+              " 워크플로우를 시작합니다."
+            ),
+            form(method := "post", action := "/curation/upload", enctype := "multipart/form-data", cls := "stack")(
+              div(cls := "field")(
+                label(`for` := "upload_file")("파일 선택 (.pdf, .txt, .md)"),
+                input(id := "upload_file", name := "file", `type` := "file", accept := ".pdf,.txt,.md", required := true)
               ),
-              textarea(id := "source_text", name := "source_text", rows := 10, required := true, placeholder := "분석할 논문 초록이나 발췌 본문을 붙여 넣으세요...")()
+              div(cls := "row-3")(
+                div(cls := "field")(
+                  label(`for` := "upload_title")("문서 제목 (비우면 자동 추정)"),
+                  input(id := "upload_title", name := "document_title", `type` := "text", placeholder := "자동 추정")
+                ),
+                div(cls := "field")(
+                  label(`for` := "upload_max_cards")("최대 카드 수"),
+                  select(id := "upload_max_cards", name := "max_cards")(
+                    option(value := "5", selected := true)("5"),
+                    option(value := "4")("4"),
+                    option(value := "3")("3"),
+                    option(value := "2")("2"),
+                    option(value := "1")("1")
+                  )
+                ),
+                div(cls := "field")(
+                  label(`for` := "upload_mode")("LLM 실행 모드"),
+                  select(id := "upload_mode", name := "execution_mode")(
+                    option(value := "external_manual", selected := true)("external_manual"),
+                    option(value := "local")(s"local (${app.policy.ollama.model})")
+                  )
+                )
+              ),
+              div(cls := "actions")(
+                button(`type` := "submit", cls := "btn-primary")("PDF/문서 추출 & M1 큐레이션 시작 →")
+              )
+            )
+          ),
+          section(cls := "card")(
+            div(cls := "card-header")(
+              h2("3. 텍스트 직접 입력 큐레이션"),
+              statusBadge
             ),
-            div(cls := "actions")(
-              button(`type` := "submit", cls := "btn-primary")("워크플로우 실행 →")
+            form(method := "post", action := "/runs/start", cls := "stack")(
+              div(cls := "field")(
+                label(`for` := "document_title")("문서 제목"),
+                input(id := "document_title", name := "document_title", `type` := "text", required := true, placeholder := "논문 또는 노트 제목을 입력하세요")
+              ),
+              div(cls := "row-3")(
+                div(cls := "field")(
+                  label(`for` := "source_kind")("문서 유형"),
+                  select(id := "source_kind", name := "source_kind")(
+                    option(value := "paper")("paper"),
+                    option(value := "preprint")("preprint"),
+                    option(value := "technical_note")("technical_note")
+                  )
+                ),
+                div(cls := "field")(
+                  label(`for` := "max_cards")("최대 카드 수"),
+                  select(id := "max_cards", name := "max_cards")(
+                    option(value := "5", selected := true)("5"),
+                    option(value := "4")("4"),
+                    option(value := "3")("3"),
+                    option(value := "2")("2"),
+                    option(value := "1")("1")
+                  )
+                ),
+                div(cls := "field")(
+                  label(`for` := "execution_mode")("LLM 실행 모드"),
+                  select(id := "execution_mode", name := "execution_mode")(
+                    option(value := "external_manual", selected := true)("external_manual (프롬프트 복사/붙여넣기)"),
+                    option(value := "local")(s"local (Ollama: ${app.policy.ollama.model})")
+                  )
+                )
+              ),
+              div(cls := "field")(
+                div(cls := "field-row")(
+                  label(`for` := "source_text")("원문 텍스트"),
+                  button(`type` := "button", cls := "btn-ghost", onclick := "fillSampleDocument()")("샘플 논문 텍스트 채우기")
+                ),
+                textarea(id := "source_text", name := "source_text", rows := 8, required := true, placeholder := "분석할 논문 초록이나 발췌 본문을 붙여 넣으세요...")()
+              ),
+              div(cls := "actions")(
+                button(`type` := "submit", cls := "btn-primary")("워크플로우 실행 →")
+              )
             )
           )
         ),
-        section(cls := "card")(
-          h2("최근 M1 큐레이션 실행"),
-          if curationRuns.isEmpty then p(cls := "muted")("아직 실행 이력이 없습니다.")
-          else
-            div(cls := "stack-sm")(
-              curationRuns.map { r =>
-                val title = r.context.get("document_title").map(_.str).getOrElse(r.workflowId)
-                a(href := s"/runs/${r.runId}", cls := "run-item")(
-                  div(cls := "run-item-top")(strong(title), statusPill(r.status)),
-                  div(cls := "meta")(code(r.runId), " · step: ", code(r.currentStepId), " · ", r.updatedAt.take(19).replace("T", " "))
-                )
-              }
-            )
+        div(cls := "stack")(
+          section(cls := "card")(
+            h2(s"추출 캐시된 문서 (${cachedDocs.size})"),
+            p(cls := "muted")("동일 PDF 재업로드 시 재추출하지 않고 캐시된 텍스트를 재사용합니다."),
+            if cachedDocs.isEmpty then p(cls := "muted")("아직 추출된 PDF/문서가 없습니다.")
+            else
+              div(cls := "stack-sm")(
+                cachedDocs.map { d =>
+                  div(cls := "kcard")(
+                    div(cls := "run-item-top")(
+                      strong(d.title),
+                      span(cls := "pill pill-muted")(d.extractionEngine)
+                    ),
+                    div(cls := "meta")(
+                      code(d.documentId),
+                      s" · ${d.fileName} · ${d.pages.size}/${d.originalPageCount}쪽"
+                    ),
+                    form(method := "post", action := s"/documents/${d.documentId}/curate", style := "margin-top:8px;")(
+                      button(`type` := "submit", cls := "btn-primary-sm")("캐시 문서로 M1 큐레이션 →")
+                    )
+                  )
+                }
+              )
+          ),
+          section(cls := "card")(
+            h2("최근 M1 큐레이션 실행"),
+            if curationRuns.isEmpty then p(cls := "muted")("아직 실행 이력이 없습니다.")
+            else
+              div(cls := "stack-sm")(
+                curationRuns.map { r =>
+                  val title = r.context.get("document_title").map(_.str).getOrElse(r.workflowId)
+                  a(href := s"/runs/${r.runId}", cls := "run-item")(
+                    div(cls := "run-item-top")(strong(title), statusPill(r.status)),
+                    div(cls := "meta")(code(r.runId), " · step: ", code(r.currentStepId), " · ", r.updatedAt.take(19).replace("T", " "))
+                  )
+                }
+              )
+          )
         )
       ),
       tag("script")(
@@ -427,14 +818,20 @@ object Views:
 
     val bodyContent: Frag = run.status match
       case RunStatus.AwaitingExternalLlm =>
-        val pendingObj = run.pending.map(_.obj).getOrElse(ujson.Obj().obj)
-        val promptText = pendingObj.get("prompt").map(_.str).getOrElse("")
-        val message    = pendingObj.get("message").map(_.str).getOrElse("")
-        val taskId     = pendingObj.get("task_id").map(_.str).getOrElse("")
-        val isLitJson  = taskId == "discover_literature_candidates"
-        val sampleResp = if isLitJson then SampleLiteratureJsonResponse else SampleCurationLlmResponse
+        val pendingObj   = run.pending.map(_.obj).getOrElse(ujson.Obj().obj)
+        val promptText   = pendingObj.get("prompt").map(_.str).getOrElse("")
+        val message      = pendingObj.get("message").map(_.str).getOrElse("")
+        val taskId       = pendingObj.get("task_id").map(_.str).getOrElse("")
+        val isLitJson    = taskId == "discover_literature_candidates"
+        val isPaperSum   = taskId == "summarize_paper"
+        val isJsonTask   = isLitJson || isPaperSum
+        val sampleResp   =
+          if isLitJson then SampleLiteratureJsonResponse
+          else if isPaperSum then SamplePaperSummaryJsonResponse
+          else SampleCurationLlmResponse
         val placeholderText =
-          if isLitJson then """외부 LLM이 출력한 JSON 응답({ "search_summary": "...", "papers": [...] })을 붙여 넣으세요 (```json 코드블록 포함 가능)"""
+          if isLitJson then """외부 LLM이 출력한 JSON 응답({ "search_summary": "...", "papers": [...] })을 붙여 넣으세요"""
+          else if isPaperSum then """외부 LLM이 출력한 논문 요약 JSON({ "overview": "...", "background": "...", "methodology": "...", "key_findings": [...], "conclusions": "...", "quick_take": [...] })을 붙여 넣으세요"""
           else "외부 LLM이 출력한 Title:/Claim:/Evidence:... 전체 텍스트를 붙여 넣으세요"
 
         div(cls := "stack")(
@@ -452,9 +849,11 @@ object Views:
           ),
           div(cls := "card")(
             div(cls := "card-header")(
-              h3(if isLitJson then "2. 외부 LLM JSON 응답 붙여넣기" else "2. 외부 LLM 응답 붙여넣기"),
+              h3(if isJsonTask then "2. 외부 LLM JSON 응답 붙여넣기" else "2. 외부 LLM 응답 붙여넣기"),
               button(`type` := "button", cls := "btn-ghost", onclick := "fillSampleLlmResponse()")(
-                if isLitJson then "샘플 JSON 문헌 응답 채우기" else "샘플 LLM 응답 채우기"
+                if isLitJson then "샘플 JSON 문헌 응답 채우기"
+                else if isPaperSum then "샘플 논문 요약 JSON 채우기"
+                else "샘플 LLM 응답 채우기"
               )
             ),
             form(method := "post", action := s"/runs/${run.runId}/external-llm", cls := "stack")(
@@ -462,6 +861,7 @@ object Views:
               div(cls := "actions")(
                 button(`type` := "submit", cls := "btn-primary")(
                   if isLitJson then "결정론 JSON 검증 & 후보 논문 검토로 이동 →"
+                  else if isPaperSum then "결정론 JSON 검증 & 서재함 논문 요약 반영 →"
                   else "결정론 파싱 & 워크플로우 재개 →"
                 )
               )
@@ -483,9 +883,9 @@ object Views:
             strong(s"문헌 후보 검토 Interaction 대기 중 (${discovery.papers.size}편 발견): "),
             discovery.searchSummary
           ),
-          form(method := "post", action := s"/runs/${run.runId}/interaction", cls := "stack")(
+          form(method := "post", action := s"/runs/${run.runId}/interaction", cls := "stack alt-list")(
             discovery.papers.zipWithIndex.map { case (c, idx) =>
-              div(cls := "card candidate-card")(
+              div(cls := "card candidate-card alt-item")(
                 div(cls := "card-header")(
                   label(cls := "checkbox-title")(
                     input(`type` := "checkbox", name := "selected_candidate_id", value := c.candidateId, checked := (c.relevanceScore >= 80)),
@@ -494,13 +894,14 @@ object Views:
                     if c.publicationYear.nonEmpty then span(cls := "pill pill-muted")(c.publicationYear) else frag()
                   ),
                   div(cls := "links-row")(
+                    renderCitationBadge(c.citationCount, CitationDate.currentYearMonth(), ""),
                     span(cls := "pill pill-info")(s"관련도 ${c.relevanceScore}"),
                     if c.sourceId.nonEmpty then code(c.sourceId) else frag()
                   )
                 ),
                 div(cls := "meta")(
                   if c.authors.nonEmpty then s"Authors: ${c.authors.mkString(", ")}" else "Authors: -",
-                  c.citationCount.map(cnt => s" · citations: $cnt (${c.citationSource})").getOrElse("")
+                  c.citationCount.map(cnt => s" · ${if c.citationSource.nonEmpty then c.citationSource else "citations"}: $cnt").getOrElse("")
                 ),
                 if c.warnings.nonEmpty then
                   div(cls := "alert alert-warn", style := "margin-top:8px;")(
@@ -508,12 +909,15 @@ object Views:
                   )
                 else frag(),
                 div(cls := "meta-block", style := "margin-top:8px;")(
-                  if c.quickTake.nonEmpty then scalatags.Text.all.p(strong("핵심 기여: "), c.quickTake) else frag(),
+                  renderQuickTakeBlock(c.quickTake),
                   if c.whyRelevant.nonEmpty then scalatags.Text.all.p(strong("연구질문 관련 이유: "), c.whyRelevant) else frag(),
-                  if c.abstractOrSummary.nonEmpty then scalatags.Text.all.p(strong("초록/요약: "), c.abstractOrSummary) else frag(),
+                  if c.abstractOrSummary.nonEmpty then scalatags.Text.all.p(strong("핵심 요약 / 초록: "), c.abstractOrSummary) else frag(),
                   if c.caution.nonEmpty then scalatags.Text.all.p(strong("주의사항: "), c.caution) else frag()
                 ),
                 div(cls := "links-row", style := "margin-top:8px;")(
+                  if c.fullTextUrl.nonEmpty then a(href := c.fullTextUrl, target := "_blank", cls := "btn-ghost")(
+                    if c.fullTextUrl.toLowerCase.contains("/html/") || !c.fullTextUrl.toLowerCase.endsWith(".pdf") then "HTML 원문 ↗" else "Full Text ↗"
+                  ) else frag(),
                   if c.abstractUrl.nonEmpty then a(href := c.abstractUrl, target := "_blank", cls := "btn-ghost")("Abstract ↗") else frag(),
                   if c.pdfUrl.nonEmpty then a(href := c.pdfUrl, target := "_blank", cls := "btn-ghost")("PDF ↗") else frag(),
                   if c.landingUrl.nonEmpty && c.landingUrl != c.abstractUrl then a(href := c.landingUrl, target := "_blank", cls := "btn-ghost")("Landing ↗") else frag()
@@ -537,9 +941,9 @@ object Views:
             code("knowledge_cards.jsonl"),
             "에 기록됩니다."
           ),
-          form(method := "post", action := s"/runs/${run.runId}/interaction", cls := "stack")(
+          form(method := "post", action := s"/runs/${run.runId}/interaction", cls := "stack alt-list")(
             candidates.zipWithIndex.map { case (c, idx) =>
-              div(cls := "card candidate-card")(
+              div(cls := "card candidate-card alt-item")(
                 div(cls := "card-header")(
                   div(strong(s"후보 #${idx + 1} · "), code(c.candidateId)),
                   if c.groundedInSource then span(cls := "pill pill-ok")("✓ 원문 발췌 근거 일치")
@@ -557,10 +961,10 @@ object Views:
                   textarea(name := s"claim_${c.candidateId}", rows := 3)(c.claim)
                 ),
                 div(cls := "meta-block")(
-                  p(strong("Evidence: "), c.evidence.mkString(" / ")),
+                  renderVerbatimQuotesBox(c.sourceExcerpt, c.evidence),
                   p(strong("Labels: "), c.labels.map(l => span(cls := "tag")(l))),
-                  p(strong("Conditions: "), c.conditions),
-                  p(strong("Limits: "), c.limits)
+                  p(strong("적용 조건 (Conditions): "), c.conditions),
+                  p(strong("주장 적용 한계 (Claim Limits): "), c.limits)
                 ),
                 div(cls := "decision-row")(
                   label(cls := "radio-pill")(
@@ -595,8 +999,21 @@ object Views:
             h3(s"기존 승인 지식 검색 결과 (${matched.size}건)"),
             pre(cls := "json-box")(summaryTxt),
             form(method := "post", action := s"/intents/$intentId/discover", style := "margin-top:16px;")(
-              input(`type` := "hidden", name := "target_paper_count", value := "8"),
+              input(`type` := "hidden", name := "target_paper_count", value := "12"),
               button(`type` := "submit", cls := "btn-primary")("바로 M1 외부 LLM 문헌 탐색(JSON) 시작 →")
+            )
+          )
+        )
+
+      case RunStatus.Completed if run.workflowId == "m1_paper_summary" =>
+        val updatedPaper = read[PreservedPaper](run.context("updated_paper"))
+        div(cls := "stack")(
+          div(cls := "alert alert-ok")(strong("서재함 논문 요약 업데이트 완료! "), updatedPaper.title),
+          div(cls := "card")(
+            renderQuickTakeBlock(updatedPaper.quickTake),
+            div(cls := "summary-paragraphs", style := "margin-top:10px;")(updatedPaper.abstractOrSummary),
+            div(cls := "actions", style := "margin-top:16px;")(
+              a(href := s"/papers#${updatedPaper.paperId}", cls := "btn-primary")("서재함에서 업데이트된 논문 보기 →")
             )
           )
         )
@@ -624,7 +1041,7 @@ object Views:
             div(cls := "actions", style := "margin-top:16px;")(
               a(href := "/papers", cls := "btn-ghost")("서재함 전체 보기 →"),
               " ",
-              a(href := "/knowledge", cls := "btn-ghost")("Shared-Phenomena 원장 보기 →")
+              a(href := "/ledger", cls := "btn-ghost")("원장 로그 보기 →")
             )
           )
         )
@@ -639,7 +1056,9 @@ object Views:
             if approved.isEmpty then p(cls := "muted")("승인된 카드가 없습니다.")
             else div(cls := "stack-sm")(approved.map(renderKnowledgeCard(_, showDelete = false))),
             div(cls := "actions", style := "margin-top: 16px;")(
-              a(href := "/knowledge", cls := "btn-primary")("전체 승인 지식 · Shared-Phenomena 원장 보기 →")
+              a(href := "/knowledge", cls := "btn-primary")("전체 승인 지식 카드 보기 →"),
+              " ",
+              a(href := "/ledger", cls := "btn-ghost")("원장 로그 보기 →")
             )
           )
         )
@@ -669,43 +1088,151 @@ object Views:
       bodyContent
     )
 
-  // --- 5. Knowledge Cards & Shared-Phenomena Ledger Page ---
+  // --- 5. Dedicated Approved Knowledge Cards Page (Multi-Select Labels + Label Merge) ---
 
-  def knowledgeAndLedgerPage(cards: List[KnowledgeCard], phenomena: List[PhenomenonRecord]): String =
+  def knowledgePage(
+      cards: List[KnowledgeCard],
+      totalCardCount: Int,
+      labelCounts: List[(String, Int)],
+      filterPaperId: Option[String],
+      selectedLabels: List[String],
+      matchMode: String,
+      notice: Option[String]
+  ): String =
+    def buildKnowledgeHref(labelsList: List[String], mode: String, paperOpt: Option[String]): String =
+      val params = scala.collection.mutable.ListBuffer.empty[String]
+      paperOpt.foreach(p => params += s"paperId=${java.net.URLEncoder.encode(p, java.nio.charset.StandardCharsets.UTF_8)}")
+      if labelsList.nonEmpty then
+        val joined = labelsList.distinct.mkString(",")
+        params += s"labels=${java.net.URLEncoder.encode(joined, java.nio.charset.StandardCharsets.UTF_8)}"
+      if mode != "and" then params += s"match=$mode"
+      if params.isEmpty then "/knowledge" else "/knowledge?" + params.mkString("&")
+
+    def toggleLabelHref(lbl: String): String =
+      val next =
+        if selectedLabels.exists(_.equalsIgnoreCase(lbl)) then selectedLabels.filterNot(_.equalsIgnoreCase(lbl))
+        else selectedLabels :+ lbl
+      buildKnowledgeHref(next, matchMode, filterPaperId)
+
     layout(
-      "승인 지식 · 원장",
+      "승인 지식 카드",
       "knowledge",
-      div(cls := "grid-2")(
+      div(cls := "stack")(
+        notice.map(n => div(cls := "alert alert-ok")(n)),
         section(cls := "card")(
-          h2(s"승인 지식 카드 (${cards.size})"),
-          p(cls := "muted")(code("data/knowledge_cards.jsonl"), " 정본 semantic memory (승인된 카드만 포함)"),
-          if cards.isEmpty then p(cls := "muted")("아직 승인된 지식 카드가 없습니다.")
-          else div(cls := "stack-sm")(cards.map(renderKnowledgeCard(_, showDelete = true)))
-        ),
-        section(cls := "card")(
-          h2(s"Shared-Phenomena 원장 (${phenomena.size})"),
-          p(cls := "muted")(code("data/research_fellow.db"), " SQLite 원장 (도메인 경계를 넘은 관측 가능 현상)"),
-          if phenomena.isEmpty then p(cls := "muted")("기록된 현상이 없습니다.")
-          else
-            div(cls := "stack-sm")(
-              phenomena.map { ph =>
-                div(cls := "ledger-item")(
-                  div(cls := "run-item-top")(
-                    span(cls := "pill pill-info")(ph.phenomenonType),
-                    span(cls := "meta")(s"${ph.sourceActor} → ${ph.targetActors.mkString(", ")}")
-                  ),
-                  div(cls := "meta")(
-                    code(ph.id),
-                    " · run: ",
-                    a(href := s"/runs/${ph.workflowRunId}")(code(ph.workflowRunId)),
-                    " · ",
-                    ph.createdAt.take(19).replace("T", " ")
-                  ),
-                  pre(cls := "json-box")(ujson.write(ph.payload, indent = 2))
-                )
-              }
+          div(cls := "card-header")(
+            div(
+              h2(
+                if selectedLabels.nonEmpty || filterPaperId.isDefined then
+                  s"승인 지식 카드 (${cards.size} / 전체 ${totalCardCount}건)"
+                else s"승인 지식 카드 (${cards.size}건)"
+              ),
+              p(cls := "muted")(
+                code("data/knowledge_cards.jsonl"),
+                " 정본 semantic memory · 모든 레이블은 소문자로 정규화됩니다. 여러 레이블을 클릭해 멀티 선택 필터링할 수 있습니다."
+              )
+            ),
+            div(cls := "links-row")(
+              filterPaperId.map(pid => a(href := buildKnowledgeHref(selectedLabels, matchMode, None), cls := "btn-ghost")(s"논문 필터 해제 ($pid) ✕")),
+              if selectedLabels.nonEmpty then
+                a(href := buildKnowledgeHref(Nil, "and", filterPaperId), cls := "btn-ghost")(s"레이블 전체 해제 (${selectedLabels.size}) ✕")
+              else frag(),
+              a(href := "/ledger", cls := "btn-ghost")("원장 로그 보기 →")
             )
+          ),
+          if labelCounts.nonEmpty then
+            div(cls := "label-filter-bar")(
+              a(
+                href := buildKnowledgeHref(Nil, "and", filterPaperId),
+                cls := (if selectedLabels.isEmpty then "tag-link tag-link-active" else "tag-link")
+              )(s"전체 ($totalCardCount)"),
+              labelCounts.map { case (lbl, cnt) =>
+                val isActive = selectedLabels.exists(_.equalsIgnoreCase(lbl))
+                a(
+                  href := toggleLabelHref(lbl),
+                  cls := (if isActive then "tag-link tag-link-active" else "tag-link")
+                )((if isActive then "✓ " else "") + s"$lbl ($cnt)")
+              },
+              if selectedLabels.size >= 2 then
+                div(cls := "links-row", style := "width:100%;margin-top:6px;padding-top:6px;border-top:1px solid #e2e8f0;")(
+                  span(cls := "meta")("멀티 선택 조건:"),
+                  a(
+                    href := buildKnowledgeHref(selectedLabels, "and", filterPaperId),
+                    cls := (if matchMode == "and" then "pill pill-info" else "pill pill-muted"),
+                    style := "text-decoration:none;"
+                  )("AND (모두 포함)"),
+                  a(
+                    href := buildKnowledgeHref(selectedLabels, "or", filterPaperId),
+                    cls := (if matchMode == "or" then "pill pill-info" else "pill pill-muted"),
+                    style := "text-decoration:none;"
+                  )("OR (하나라도 포함)")
+                )
+              else frag()
+            )
+          else frag(),
+          if labelCounts.size >= 2 then
+            tag("details")(style := "margin-bottom:16px;")(
+              tag("summary")(cls := "meta", style := "cursor:pointer;font-weight:600;")("⚙ 레이블 병합 · 정리 (Merge Labels)"),
+              form(method := "post", action := "/knowledge/merge-labels", cls := "ask-confirm-box stack-sm")(
+                p(cls := "meta", style := "margin:0;")("통합할 기존 레이블을 선택하고 대표 레이블 이름(소문자 자동 정규화)을 입력하세요. append-only 별칭으로 기록됩니다."),
+                div(cls := "links-row")(
+                  labelCounts.map { case (lbl, cnt) =>
+                    label(cls := "radio-pill", style := "font-size:0.86rem;background:#f8fafc;padding:3px 8px;border:1px solid #e2e8f0;border-radius:6px;")(
+                      input(`type` := "checkbox", name := "from_label", value := lbl),
+                      s" $lbl ($cnt)"
+                    )
+                  }
+                ),
+                div(cls := "intent-controls")(
+                  input(`type` := "text", name := "target_label", required := true, placeholder := "병합 대상 대표 레이블 (예: agent harness)", style := "max-width:340px;"),
+                  button(`type` := "submit", cls := "btn-primary-sm")("선택 레이블 병합 →")
+                )
+              )
+            )
+          else frag(),
+          if cards.isEmpty then p(cls := "muted")("조건에 해당하는 승인 지식 카드가 없습니다.")
+          else div(cls := "stack alt-list")(cards.map(renderKnowledgeCard(_, showDelete = true, selectedLabels = selectedLabels, matchMode = matchMode, filterPaperId = filterPaperId)))
         )
+      )
+    )
+
+  // --- 5b. Dedicated Shared-Phenomena Ledger (Observability / System Audit Log) ---
+
+  def ledgerPage(phenomena: List[PhenomenonRecord]): String =
+    layout(
+      "원장 로그 (Shared-Phenomena)",
+      "ledger",
+      section(cls := "card")(
+        div(cls := "card-header")(
+          div(
+            h2(s"Shared-Phenomena 원장 로그 (${phenomena.size})"),
+            p(cls := "muted")(
+              code("data/research_fellow.db"),
+              " SQLite 원장 · M1/M2/연구자 경계를 넘나든 모든 관측 가능한 현상(curation_intent, decision_request, decision, knowledge_update, advice_report)의 감사 로그입니다."
+            )
+          ),
+          a(href := "/knowledge", cls := "btn-ghost")("← 승인 지식 카드로 돌아가기")
+        ),
+        if phenomena.isEmpty then p(cls := "muted")("기록된 현상이 없습니다.")
+        else
+          div(cls := "stack-sm alt-list")(
+            phenomena.map { ph =>
+              div(cls := "ledger-item alt-item")(
+                div(cls := "run-item-top")(
+                  span(cls := "pill pill-info")(ph.phenomenonType),
+                  span(cls := "meta")(s"${ph.sourceActor} → ${ph.targetActors.mkString(", ")}")
+                ),
+                div(cls := "meta")(
+                  code(ph.id),
+                  " · run: ",
+                  a(href := s"/runs/${ph.workflowRunId}")(code(ph.workflowRunId)),
+                  " · ",
+                  ph.createdAt.take(19).replace("T", " ")
+                ),
+                pre(cls := "json-box")(ujson.write(ph.payload, indent = 2))
+              )
+            }
+          )
       )
     )
 
@@ -768,23 +1295,101 @@ object Views:
       )
     )
 
-  private def renderKnowledgeCard(card: KnowledgeCard, showDelete: Boolean): Frag =
-    div(cls := "kcard")(
-      div(cls := "run-item-top")(strong(card.title), code(card.cardId)),
-      p(card.claim),
+  private def renderKnowledgeCard(
+      card: KnowledgeCard,
+      showDelete: Boolean,
+      selectedLabels: List[String] = Nil,
+      matchMode: String = "and",
+      filterPaperId: Option[String] = None
+  ): Frag =
+    val boundPaperId = if card.paperId.nonEmpty then card.paperId else card.citation.paperId
+
+    def cardLabelHref(l: String): String =
+      val next =
+        if selectedLabels.exists(_.equalsIgnoreCase(l)) then selectedLabels.filterNot(_.equalsIgnoreCase(l))
+        else selectedLabels :+ l
+      val params = scala.collection.mutable.ListBuffer.empty[String]
+      filterPaperId.foreach(p => params += s"paperId=${java.net.URLEncoder.encode(p, java.nio.charset.StandardCharsets.UTF_8)}")
+      if next.nonEmpty then params += s"labels=${java.net.URLEncoder.encode(next.distinct.mkString(","), java.nio.charset.StandardCharsets.UTF_8)}"
+      if matchMode != "and" then params += s"match=$matchMode"
+      if params.isEmpty then "/knowledge" else "/knowledge?" + params.mkString("&")
+
+    div(cls := "kcard alt-item")(
+      div(cls := "run-item-top")(strong(cls := "card-title-lg")(card.title), code(card.cardId)),
+      if boundPaperId.nonEmpty then
+        div(cls := "citation-chip")(
+          a(href := s"/papers#$boundPaperId")(
+            s"📄 ${card.citation.shortLabel}",
+            if card.citation.venue.nonEmpty then s" · ${card.citation.venue}" else "",
+            if card.citation.doi.nonEmpty then s" · DOI:${card.citation.doi}" else ""
+          ),
+          " ",
+          code(boundPaperId)
+        )
+      else frag(),
+      p(cls := "claim-text")(card.claim),
       div(cls := "meta-block")(
-        p(strong("Evidence: "), card.evidence.mkString(" / ")),
-        p(strong("Labels: "), card.labels.map(l => span(cls := "tag")(l))),
-        p(strong("Conditions: "), card.conditions),
-        p(strong("Limits: "), card.limits),
+        renderVerbatimQuotesBox(card.sourceExcerpt, card.evidence),
+        p(
+          strong("Labels: "),
+          card.labels.map { l =>
+            val isActive = selectedLabels.exists(_.equalsIgnoreCase(l))
+            a(href := cardLabelHref(l), cls := (if isActive then "tag-link tag-link-active" else "tag-link"))(l)
+          }
+        ),
+        p(strong("적용 조건 (Conditions): "), card.conditions),
+        p(strong("주장 적용 한계 (Claim Limits): "), card.limits),
         p(cls := "meta")(s"Source: ${card.sourceTitle} (${card.sourceKind}) · approved ${card.approvedAt.take(19).replace("T", " ")}")
       ),
       if showDelete then
-        form(method := "post", action := s"/cards/${card.cardId}/delete", style := "margin-top:8px;")(
+        form(method := "post", action := s"/cards/${card.cardId}/delete", style := "margin-top:10px;")(
           button(`type` := "submit", cls := "btn-danger-sm")("논리 삭제 (Tombstone)")
         )
       else frag()
     )
+
+  private def renderVerbatimQuotesBox(sourceExcerpt: String, evidence: List[String]): Frag =
+    val lines =
+      val fromExcerpt = sourceExcerpt.linesIterator.map(_.trim).filter(_.nonEmpty).toList
+      if fromExcerpt.nonEmpty then fromExcerpt else evidence.map(_.trim).filter(_.nonEmpty)
+    if lines.isEmpty then frag()
+    else
+      div(cls := "source-excerpt-box")(
+        div(cls := "source-excerpt-title")("관련 원문 인용 (Verbatim Source Quotes)"),
+        ul(cls := "quote-list")(
+          lines.map(q => li(cls := "source-excerpt-text")(s"“$q”"))
+        )
+      )
+
+  private def renderQuickTakeBlock(quickTake: String): Frag =
+    val items = quickTake.linesIterator.map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).take(3).toList
+    if items.isEmpty then frag()
+    else if items.size == 1 then
+      scalatags.Text.all.p(strong("Quick Take: "), items.head)
+    else
+      div(style := "margin:6px 0;")(
+        strong("Quick Take:"),
+        ul(cls := "warn-list", style := "margin-top:4px;")(items.map(i => li(i)))
+      )
+
+  private def renderCitationBadge(countOpt: Option[Int], checkedAt: String, fallbackDate: String): Frag =
+    val ym =
+      val c = CitationDate.formatYearMonth(checkedAt)
+      if c.nonEmpty then c else CitationDate.formatYearMonth(fallbackDate)
+    val ymSuffix = if ym.nonEmpty then s" ($ym)" else ""
+    countOpt match
+      case Some(cnt) if cnt >= 100 => span(cls := "pill pill-ok")(s"★ 인용 $cnt$ymSuffix")
+      case Some(cnt)               => span(cls := "pill pill-info")(s"인용 $cnt$ymSuffix")
+      case None                    => span(cls := "pill pill-muted")("인용 미확인")
+
+  private def shortSourceLabel(raw: String): String = raw.trim.toLowerCase match
+    case "external_llm_json"              => "from_llm"
+    case "inferred_from_pdf"              => "from_pdf"
+    case "crossref_doi" | "crossref_title" => "from_crossref"
+    case "arxiv_id"                       => "from_arxiv"
+    case "manual_text"                    => "from_text"
+    case other if other.nonEmpty          => other
+    case _                                => "from_llm"
 
   private def statusPill(status: RunStatus): Frag = status match
     case RunStatus.Completed           => span(cls := "pill pill-ok")("completed")
@@ -792,6 +1397,36 @@ object Views:
     case RunStatus.AwaitingInteraction => span(cls := "pill pill-warn")("awaiting_interaction")
     case RunStatus.Failed              => span(cls := "pill pill-err")("failed")
     case RunStatus.Running             => span(cls := "pill pill-muted")("running")
+
+  private val SamplePaperSummaryJsonResponse =
+    """{
+      |  "overview": "코딩 에이전트 평가에서 모델 자체보다 에이전트 하네스(스캐폴드) 선택이 비용과 실패 패턴을 지배함을 실증",
+      |  "background": [
+      |    "하네스 정의: 모델에 도구 제공, 컨텍스트 관리, 종료 조건을 제어하는 외부 프레임워크(스캐폴드)",
+      |    "기존 리더보드 한계: 모델명과 통과율 중심 순위로 하네스 명세를 누락해 모델 역량과 스캐폴드 효과가 혼재"
+      |  ],
+      |  "methodology": [
+      |    "평가 대상 모델: 최신 에이전트 코딩 모델 2종 (Qwen 3.6 Plus, MiniMax M2.5)",
+      |    "비교 하네스: 오픈소스 하네스 3종 (Goose, OpenCode, OpenHands-SDK)",
+      |    "벤치마크: Terminal-Bench Pro 층화 추출 50개 태스크 × 300회 통제 교차 실험"
+      |  ],
+      |  "key_findings": [
+      |    "토큰 비용 차이: 동일 모델에서도 하네스 선택에 따라 해결 과제당 토큰 소모량 최대 40배 격차",
+      |    "통과율(Pass Rate): 동일 모델 내 하네스 간 차이는 0~8%p 수준으로 상대적으로 작음",
+      |    "실패 지문(Failure Fingerprints): 실패 원인이 모델이 아닌 하네스 구조적 편향에서 비롯되어 모델 간 동일 패턴 재현",
+      |    "하네스별 실패 패턴: Goose(과도한 추론 REASON) / OpenHands-SDK(검증 실패·MAX_TURNS) / OpenCode(유휴 루프·TIME 초과)"
+      |  ],
+      |  "conclusions": [
+      |    "평가 단위 전환: 모델 단독 비교 대신 '하네스–모델 쌍(Harness–Model Pair)'을 기본 평가 단위로 채택 권고",
+      |    "투명한 지표 공개: 통과율 외 토큰 비용, 지연 시간, 무행동 턴(No-action turns) 비율 및 전체 하네스 사양 공개 필요"
+      |  ],
+      |  "quick_take": [
+      |    "동일 모델이라도 하네스 선택만으로 과제당 토큰 비용 최대 40배 격차",
+      |    "실패 패턴은 모델이 아닌 하네스 구조에 귀속되는 '실패 지문' 현상 확인",
+      |    "에이전트 평가 단위를 '하네스–모델 쌍'으로 전환해야 함을 실증"
+      |  ],
+      |  "caution": "터미널 기반 코딩 과제(50개) 중심 평가로 일반 사무·멀티모달 에이전트 일반화는 추가 검증 필요"
+      |}""".stripMargin
 
   private val jsHelpers =
     """function copyPrompt() {
@@ -801,65 +1436,94 @@ object Views:
 
   private val css =
     """* { box-sizing: border-box; }
-      |body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f6f8fa; color: #1f2328; line-height: 1.5; }
-      |.container { max-width: 1220px; margin: 0 auto; padding: 20px; }
+      |html { font-size: 15px; }
+      |body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; background: #f4f6f9; color: #1f2328; line-height: 1.6; font-size: 1rem; }
+      |.container { max-width: 1280px; margin: 0 auto; padding: 24px; }
       |.topbar { background: #0f172a; color: #fff; border-bottom: 1px solid #1e293b; }
-      |.topbar-inner { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; flex-wrap: wrap; gap: 10px; }
-      |.brand { color: #fff; text-decoration: none; font-weight: 700; font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
-      |.badge-scala { background: #dc322f; color: #fff; font-size: 0.72rem; padding: 2px 7px; border-radius: 999px; }
+      |.topbar-inner { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; flex-wrap: wrap; gap: 12px; }
+      |.brand { color: #fff; text-decoration: none; font-weight: 700; font-size: 1.15rem; display: flex; align-items: center; gap: 8px; }
+      |.badge-scala { background: #dc322f; color: #fff; font-size: 0.78rem; padding: 2px 8px; border-radius: 999px; }
       |.nav { display: flex; gap: 6px; flex-wrap: wrap; }
-      |.nav-link { color: #cbd5e1; text-decoration: none; padding: 6px 11px; border-radius: 6px; font-size: 0.88rem; }
+      |.nav-link { color: #cbd5e1; text-decoration: none; padding: 7px 13px; border-radius: 6px; font-size: 0.94rem; }
       |.nav-link:hover, .nav-link.active { background: #1e293b; color: #fff; }
-      |.grid-2 { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 20px; align-items: start; }
-      |@media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
-      |.card { background: #fff; border: 1px solid #d0d7de; border-radius: 10px; padding: 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); }
-      |.card-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
-      |.page-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-      |h2, h3 { margin: 0 0 8px 0; }
-      |.muted { color: #57606a; font-size: 0.9rem; margin-top: 0; }
-      |.meta { color: #57606a; font-size: 0.82rem; }
-      |.stack { display: flex; flex-direction: column; gap: 14px; }
-      |.stack-sm { display: flex; flex-direction: column; gap: 10px; }
-      |.row-3 { display: grid; grid-template-columns: 1fr 0.7fr 1.6fr; gap: 10px; }
-      |.field { display: flex; flex-direction: column; gap: 5px; }
+      |.grid-2 { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 22px; align-items: start; }
+      |@media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+      |.card { background: #fff; border: 1px solid #d0d7de; border-radius: 10px; padding: 22px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+      |.card-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+      |.page-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+      |h2 { margin: 0 0 10px 0; font-size: 1.32rem; }
+      |h3 { margin: 0 0 8px 0; font-size: 1.12rem; }
+      |.card-title-lg { font-size: 1.08rem; }
+      |.claim-text { font-size: 1.02rem; font-weight: 500; margin: 8px 0 12px 0; color: #0f172a; }
+      |.muted { color: #57606a; font-size: 0.95rem; margin-top: 0; }
+      |.meta { color: #57606a; font-size: 0.88rem; }
+      |.stack { display: flex; flex-direction: column; gap: 16px; }
+      |.stack-sm { display: flex; flex-direction: column; gap: 12px; }
+      |.alt-list > .alt-item:nth-child(odd) { background: #ffffff; border-color: #d0d7de; }
+      |.alt-list > .alt-item:nth-child(even) { background: #eef4fb; border-color: #bfd2e8; }
+      |.row-3 { display: grid; grid-template-columns: 1fr 0.75fr 1.6fr; gap: 12px; }
+      |.field { display: flex; flex-direction: column; gap: 6px; }
       |.field-row { display: flex; justify-content: space-between; align-items: center; }
-      |label { font-weight: 600; font-size: 0.86rem; }
-      |input[type=text], select, textarea { width: 100%; padding: 9px 11px; border: 1px solid #d0d7de; border-radius: 6px; font: inherit; font-size: 0.92rem; }
-      |textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.84rem; }
-      |.select-sm { width: auto; padding: 5px 8px; font-size: 0.82rem; }
-      |.btn-primary { display: inline-block; background: #0969da; color: #fff; border: none; padding: 9px 16px; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 0.9rem; }
+      |label { font-weight: 600; font-size: 0.92rem; }
+      |input[type=text], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #d0d7de; border-radius: 6px; font: inherit; font-size: 0.96rem; background: #fff; }
+      |textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; line-height: 1.55; }
+      |.select-sm { width: auto; padding: 6px 10px; font-size: 0.88rem; }
+      |.file-input-sm { font-size: 0.84rem; max-width: 210px; }
+      |.bound-cards-box { margin-top: 12px; padding: 10px 12px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; font-size: 0.92rem; }
+      |.citation-chip { margin: 6px 0 10px 0; padding: 6px 10px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; font-size: 0.9rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+      |.citation-chip a { color: #1d4ed8; text-decoration: none; font-weight: 600; }
+      |.citation-chip a:hover { text-decoration: underline; }
+      |.source-excerpt-box { margin: 10px 0; padding: 12px 14px; background: #fffdf5; border-left: 4px solid #d97706; border-top: 1px solid #fde68a; border-right: 1px solid #fde68a; border-bottom: 1px solid #fde68a; border-radius: 6px; }
+      |.source-excerpt-title { font-size: 0.84rem; font-weight: 700; color: #92400e; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.02em; }
+      |.source-excerpt-text { margin: 0; font-size: 0.93rem; color: #334155; white-space: pre-wrap; line-height: 1.6; }
+      |.quote-list { margin: 4px 0 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+      |.inline-ask { position: relative; display: inline-block; }
+      |.inline-ask > summary { list-style: none; cursor: pointer; }
+      |.ask-confirm-box { margin-top: 8px; padding: 10px 12px; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+      |.paper-common-section { margin-top: 10px; padding: 12px 14px; background: rgba(255,255,255,0.72); border: 1px solid #e2e8f0; border-radius: 8px; }
+      |.paper-rq-section { margin-top: 10px; padding: 12px 14px; background: #f8fafc; border: 1px dashed #94a3b8; border-radius: 8px; }
+      |.section-tag { font-size: 0.78rem; font-weight: 700; color: #475569; text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 6px; }
+      |.section-tag-rq { font-size: 0.78rem; font-weight: 700; color: #0369a1; text-transform: uppercase; letter-spacing: 0.03em; }
+      |.summary-paragraphs { white-space: pre-wrap; margin-top: 4px; line-height: 1.65; color: #1e293b; }
+      |.rq-link-box { padding: 8px 10px; background: #fff; border: 1px solid #dbeafe; border-radius: 6px; }
+      |.rq-link-box-active { border-left: 4px solid #0969da; background: #f0f7ff; }
+      |.label-filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 18px 0; padding: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+      |.tag-link { display: inline-block; background: #eef2ff; color: #3730a3; padding: 3px 10px; border-radius: 999px; font-size: 0.88rem; font-weight: 600; text-decoration: none; margin-right: 5px; margin-bottom: 4px; border: 1px solid #c7d2fe; }
+      |.tag-link:hover { background: #c7d2fe; color: #1e1b4b; }
+      |.tag-link-active { background: #3730a3; color: #ffffff; border-color: #3730a3; }
+      |.btn-primary { display: inline-block; background: #0969da; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 0.96rem; }
       |.btn-primary:hover { background: #0550ae; }
-      |.btn-primary-sm { display: inline-block; background: #0969da; color: #fff; border: none; padding: 6px 12px; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 0.82rem; }
+      |.btn-primary-sm { display: inline-block; background: #0969da; color: #fff; border: none; padding: 7px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; font-size: 0.88rem; }
       |.btn-primary-sm:hover { background: #0550ae; }
-      |.btn-ghost { display: inline-block; background: #f6f8fa; color: #24292f; border: 1px solid #d0d7de; padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 0.82rem; text-decoration: none; }
+      |.btn-ghost { display: inline-block; background: #f6f8fa; color: #24292f; border: 1px solid #d0d7de; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 0.88rem; text-decoration: none; }
       |.btn-ghost:hover { background: #eaeef2; }
-      |.btn-danger-sm { background: #fff; color: #cf222e; border: 1px solid #cf222e; padding: 4px 9px; border-radius: 6px; cursor: pointer; font-size: 0.78rem; }
-      |.pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.76rem; font-weight: 600; }
+      |.btn-danger-sm { background: #fff; color: #cf222e; border: 1px solid #cf222e; padding: 5px 11px; border-radius: 6px; cursor: pointer; font-size: 0.84rem; }
+      |.pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.82rem; font-weight: 600; }
       |.pill-ok { background: #dafbe1; color: #116329; }
       |.pill-info { background: #ddf4ff; color: #0969da; }
       |.pill-warn { background: #fff8c5; color: #9a6700; }
       |.pill-err { background: #ffebe9; color: #cf222e; }
       |.pill-muted { background: #eaeef2; color: #57606a; }
-      |.run-item { display: block; text-decoration: none; color: inherit; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; background: #fbfcfd; }
+      |.run-item { display: block; text-decoration: none; color: inherit; border: 1px solid #d0d7de; border-radius: 8px; padding: 14px; background: #ffffff; }
       |.run-item:hover { border-color: #0969da; background: #f0f7ff; }
-      |.run-item-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 4px; flex-wrap: wrap; }
-      |.intent-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px; background: #fff; border: 1px solid #d0d7de; border-radius: 6px; flex-wrap: wrap; }
+      |.run-item-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+      |.intent-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; background: #fff; border: 1px solid #d0d7de; border-radius: 6px; flex-wrap: wrap; }
       |.intent-controls { display: flex; align-items: center; gap: 8px; }
-      |.paper-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid #e5e7eb; flex-wrap: wrap; }
-      |.links-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-      |.checkbox-title { display: flex; align-items: center; gap: 8px; font-size: 0.96rem; cursor: pointer; }
-      |.alert { padding: 12px 14px; border-radius: 8px; font-size: 0.9rem; }
+      |.paper-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 14px; padding-top: 12px; border-top: 1px solid #d8dee4; flex-wrap: wrap; }
+      |.links-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      |.checkbox-title { display: flex; align-items: center; gap: 8px; font-size: 1.04rem; cursor: pointer; }
+      |.alert { padding: 14px 16px; border-radius: 8px; font-size: 0.96rem; }
       |.alert-info { background: #ddf4ff; border: 1px solid #54aeff; color: #0a3069; }
       |.alert-warn { background: #fff8c5; border: 1px solid #d4a72c; color: #4d2d00; }
       |.alert-ok { background: #dafbe1; border: 1px solid #4ac26b; color: #116329; }
       |.alert-error { background: #ffebe9; border: 1px solid #ff8182; color: #82071e; }
-      |.prompt-box { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; font-size: 0.82rem; max-height: 360px; }
-      |.json-box { background: #f6f8fa; border: 1px solid #e5e7eb; padding: 8px; border-radius: 6px; font-size: 0.78rem; overflow-x: auto; white-space: pre-wrap; margin: 6px 0 0 0; }
-      |.kcard, .ledger-item, .spec-box { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; background: #fbfcfd; }
-      |.tag { display: inline-block; background: #eef2ff; color: #3730a3; padding: 1px 7px; border-radius: 4px; font-size: 0.78rem; margin-right: 4px; }
-      |.meta-block p { margin: 4px 0; font-size: 0.86rem; }
-      |.decision-row { display: flex; gap: 16px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #e5e7eb; }
-      |.radio-pill { font-weight: 500; cursor: pointer; }
-      |.warn-list { margin: 0; padding-left: 18px; }
-      |code { background: #eff1f3; padding: 1px 5px; border-radius: 4px; font-size: 0.85em; }
+      |.prompt-box { background: #0f172a; color: #e2e8f0; padding: 16px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; font-size: 0.88rem; max-height: 400px; line-height: 1.55; }
+      |.json-box { background: #f8fafc; border: 1px solid #e2e8f0; padding: 10px; border-radius: 6px; font-size: 0.84rem; overflow-x: auto; white-space: pre-wrap; margin: 8px 0 0 0; }
+      |.kcard, .ledger-item, .spec-box { border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; background: #ffffff; }
+      |.tag { display: inline-block; background: #eef2ff; color: #3730a3; padding: 2px 9px; border-radius: 4px; font-size: 0.86rem; margin-right: 5px; }
+      |.meta-block p { margin: 6px 0; font-size: 0.94rem; }
+      |.decision-row { display: flex; gap: 18px; margin-top: 12px; padding-top: 12px; border-top: 1px solid #d8dee4; }
+      |.radio-pill { font-weight: 500; cursor: pointer; font-size: 0.96rem; }
+      |.warn-list { margin: 0; padding-left: 20px; }
+      |code { background: #eff1f3; padding: 2px 6px; border-radius: 4px; font-size: 0.88em; }
       |""".stripMargin

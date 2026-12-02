@@ -1,6 +1,6 @@
 package io.researchfellow.domain.memory
 
-import io.researchfellow.domain.model.{CurationIntentRecord, PreservedPaper, ResearchQuestionRecord}
+import io.researchfellow.domain.model.{CurationIntentRecord, PaperQuestionLink, PreservedPaper, ResearchQuestionRecord}
 import upickle.default.*
 
 import java.nio.file.{Files, Path}
@@ -77,6 +77,16 @@ class ResearchStateStore(dbPath: Path):
     finally ps.close()
   }
 
+  def markResearchQuestionExplored(rqId: String): Unit =
+    listResearchQuestions(500).find(_.rqId == rqId).foreach { rq =>
+      saveResearchQuestion(rq.copy(status = "explored"))
+    }
+
+  def markCurationIntentCompleted(intentId: String): Unit =
+    getCurationIntent(intentId).foreach { intent =>
+      saveCurationIntent(intent.copy(status = "completed"))
+    }
+
   def saveCurationIntent(intent: CurationIntentRecord): Unit = withConn { conn =>
     val ps = conn.prepareStatement(
       "INSERT OR REPLACE INTO curation_intents (intent_id, rq_id, payload_json, created_at) VALUES (?, ?, ?, ?)"
@@ -136,6 +146,72 @@ class ResearchStateStore(dbPath: Path):
       if rs.next() then Some(read[PreservedPaper](rs.getString(1))) else None
     finally ps.close()
   }
+
+  def attachExtractedDocument(paperId: String, documentId: String, fileName: String): Option[PreservedPaper] =
+    getPreservedPaper(paperId).map { existing =>
+      val updated = existing.copy(
+        extractedDocumentId = Some(documentId),
+        extractedFileName = Some(fileName)
+      )
+      savePreservedPapers(List(updated))
+      updated
+    }
+
+  def updatePaperCitation(
+      paperId: String,
+      title: String,
+      authors: List[String],
+      publicationYear: String,
+      venue: String,
+      doi: String,
+      sourceId: String,
+      abstractUrl: String,
+      fullTextUrl: String,
+      shelfStatus: String,
+      citationCountOpt: Option[Int] = None,
+      citationCheckedAt: String = ""
+  ): Option[PreservedPaper] =
+    getPreservedPaper(paperId).map { existing =>
+      val updated = existing.copy(
+        title = if title.trim.nonEmpty then title.trim else existing.title,
+        authors = authors,
+        publicationYear = publicationYear.trim,
+        venue = venue.trim,
+        doi = doi.trim,
+        sourceId = if sourceId.trim.nonEmpty then sourceId.trim else existing.sourceId,
+        abstractUrl = abstractUrl.trim,
+        fullTextUrl = fullTextUrl.trim,
+        shelfStatus = if shelfStatus.trim.nonEmpty then shelfStatus.trim else existing.shelfStatus,
+        citationCount = citationCountOpt.orElse(existing.citationCount),
+        citationSource = if citationCountOpt.isDefined && existing.citationSource.isEmpty then "manual" else existing.citationSource,
+        citationCheckedAt = if citationCountOpt.isDefined && citationCheckedAt.nonEmpty then citationCheckedAt else existing.citationCheckedAt
+      )
+      savePreservedPapers(List(updated))
+      updated
+    }
+
+  def updatePaperSummary(
+      paperId: String,
+      formattedSummary: String,
+      quickTake: String,
+      caution: String
+  ): Option[PreservedPaper] =
+    getPreservedPaper(paperId).map { existing =>
+      val updated = existing.copy(
+        abstractOrSummary = formattedSummary,
+        quickTake = if quickTake.nonEmpty then quickTake else existing.quickTake,
+        caution = if caution.nonEmpty then caution else existing.caution
+      )
+      savePreservedPapers(List(updated))
+      updated
+    }
+
+  def linkPaperToResearchQuestion(paperId: String, link: PaperQuestionLink): Option[PreservedPaper] =
+    getPreservedPaper(paperId).map { existing =>
+      val updated = existing.withMergedQuestionLink(link)
+      savePreservedPapers(List(updated))
+      updated
+    }
 
   def listPreservedPapers(limit: Int = 100): List[PreservedPaper] = withConn { conn =>
     val ps = conn.prepareStatement(

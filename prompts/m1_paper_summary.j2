@@ -1,0 +1,53 @@
+You are M1 Research Curator. Write a comprehensive, source-intrinsic Korean summary of this academic paper (independent of any specific user research question).
+
+PAPER METADATA
+Title: {{ paper_title }}
+Authors: {{ paper_authors }}
+Year: {{ publication_year }}
+Venue: {{ venue }}
+Source ID: {{ source_id }}
+
+SOURCE TEXT / EXISTING MATERIAL
+{{ source_text }}
+
+REQUIREMENTS
+- Write in **crisp, high-density Korean bullet-point style (개조식)** — avoid long narrative prose paragraphs (`~합니다/~이다` 장문 서술 지양, `항목명: 핵심 내용` 형태의 간결한 개조식 문장 사용).
+- Use ONLY verifiable facts from the supplied material (or verified published paper details if using web access). Never invent numbers, models, benchmarks, or claims.
+- Structure the summary into these 5 sections:
+  1. `overview`: 1 concise Korean sentence stating what the paper demonstrates (한 줄 핵심 개요).
+  2. `background`: 연구 배경 및 문제 의식 — JSON array of 2–4 concise bullet items (`핵심 개념/기존 한계: ...`).
+  3. `methodology`: 실험 설계 및 방법론 — JSON array of 2–4 concise bullet items (`평가 모델: ...`, `비교 대상: ...`, `벤치마크/절차: ...`).
+  4. `key_findings`: 핵심 발견 — JSON array of 3–6 concise bullet items with exact quantitative numbers or concrete failure/success patterns (`지표/항목: 구체적 수치 및 영향`).
+  5. `conclusions`: 결론 및 제언 — JSON array of 2–3 concise bullet items (`평가/설계 제언: ...`).
+- `quick_take`: 1 to 3 concise Korean bullet takeaways (maximum 3 items).
+- `caution`: scope limits, benchmark boundaries, or verification cautions in concise Korean bullet/phrase style.
+
+Return ONLY valid JSON with this exact schema. No commentary before or after the JSON.
+
+{
+  "overview": "논문의 핵심 주장을 요약한 한 줄 개요",
+  "background": [
+    "개념 정의: ...",
+    "기존 한계: ..."
+  ],
+  "methodology": [
+    "평가 모델/대상: ...",
+    "비교군/하네스: ...",
+    "벤치마크/실험 규모: ..."
+  ],
+  "key_findings": [
+    "핵심 지표 1: 구체적 정량 수치 및 영향",
+    "핵심 지표 2: 비교 결과",
+    "대표 패턴: 구체적 실패/성공 양상"
+  ],
+  "conclusions": [
+    "평가/설계 전환: ...",
+    "실무 권고: ..."
+  ],
+  "quick_take": [
+    "핵심 기여 1",
+    "핵심 기여 2",
+    "핵심 기여 3"
+  ],
+  "caution": "적용 범위 및 검증 한계(개조식)"
+}

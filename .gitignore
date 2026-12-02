@@ -16,8 +16,9 @@ project/project/
 *.iws
 out/
 
-# Runtime local data
+# Runtime local data & deployment bundle
 data/
+dist/
 
 # macOS
 .DS_Store
