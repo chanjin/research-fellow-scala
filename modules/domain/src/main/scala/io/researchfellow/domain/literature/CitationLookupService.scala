@@ -24,13 +24,15 @@ final case class ResolvedCitation(
     citationCount: Option[Int],
     citationSource: String,
     lookupSource: String, // "crossref_doi" | "arxiv_id" | "crossref_title" | "inferred_from_pdf"
-    notes: List[String] = Nil
+    notes: List[String] = Nil,
+    originalAbstract: String = ""
 ) derives ReadWriter
 
 trait CitationLookupService:
   def resolve(doc: ExtractedDocument, inferred: InferredBibliographicMetadata): ResolvedCitation
   def enrichCitationCount(paper: PreservedPaper): PreservedPaper = enrichCitationCountWithNote(paper)._1
   def enrichCitationCountWithNote(paper: PreservedPaper): (PreservedPaper, String) = (paper, "인용수 조회기 미연결")
+  def fetchOriginalAbstract(paper: PreservedPaper): Option[String] = None
 
 object CitationDate:
   private val YearMonthFmt = DateTimeFormatter.ofPattern("yy.MM")
@@ -128,6 +130,11 @@ object CitationIdentifiers:
 
       val citationCount = m.get("is-referenced-by-count").flatMap(_.numOpt).map(_.toInt)
       val sourceId      = if doi.nonEmpty then s"DOI:$doi" else ""
+      val rawAbstract = m
+        .get("abstract")
+        .flatMap(_.strOpt)
+        .map(s => s.replaceAll("""(?is)<[^>]+>""", " ").replaceAll("""\s+""", " ").trim)
+        .getOrElse("")
 
       Some(
         ResolvedCitation(
@@ -143,7 +150,8 @@ object CitationIdentifiers:
           citationCount = citationCount,
           citationSource = if citationCount.isDefined then "Crossref" else "",
           lookupSource = lookupSource,
-          notes = List(s"Crossref API($lookupSource)로 서지 정보를 확인했습니다.")
+          notes = List(s"Crossref API($lookupSource)로 서지 정보를 확인했습니다."),
+          originalAbstract = rawAbstract
         )
       )
 
@@ -173,6 +181,7 @@ object CitationIdentifiers:
           }.toList
 
           val published = firstText("published")
+          val summary   = firstText("summary")
           val year      = """^(\d{4})""".r.findFirstMatchIn(published).map(_.group(1)).getOrElse("")
           val cleanId   = arxivId.stripPrefix("arXiv:").trim
 
@@ -190,7 +199,8 @@ object CitationIdentifiers:
               citationCount = None,
               citationSource = "",
               lookupSource = "arxiv_id",
-              notes = List(s"arXiv API(arXiv:$cleanId)로 서지 정보를 확인했습니다.")
+              notes = List(s"arXiv API(arXiv:$cleanId)로 서지 정보를 확인했습니다."),
+              originalAbstract = summary
             )
           )
     catch
@@ -360,6 +370,15 @@ class ScholarlyCitationLookupService(timeoutSeconds: Int = 8) extends CitationLo
             paper.copy(citationCheckedAt = nowYm)
           else paper
         (fallback, "OpenAlex / Semantic Scholar / Crossref에서 인용수를 찾지 못했습니다. '서지/Citation 수정'에서 직접 입력할 수 있습니다.")
+
+  override def fetchOriginalAbstract(paper: PreservedPaper): Option[String] =
+    val arxivOpt = CitationIdentifiers.extractArxivId(s"${paper.sourceId} ${paper.abstractUrl} ${paper.pdfUrl} ${paper.fullTextUrl}")
+    val fromArxiv = arxivOpt.flatMap(lookupArxivById).map(_.originalAbstract).filter(_.length >= 40)
+    fromArxiv.orElse {
+      val doiOpt = Option(paper.doi).map(_.trim).filter(_.nonEmpty)
+        .orElse(CitationIdentifiers.extractDoi(s"${paper.sourceId} ${paper.abstractUrl}"))
+      doiOpt.flatMap(lookupCrossrefByDoi).map(_.originalAbstract).filter(_.length >= 40)
+    }
 
   private def getText(url: String, extraHeaders: Map[String, String] = Map.empty): Option[String] =
     try

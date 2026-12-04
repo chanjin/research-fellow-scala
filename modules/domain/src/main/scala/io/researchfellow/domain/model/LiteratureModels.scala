@@ -60,7 +60,9 @@ final case class LiteratureCandidate(
     quickTake: String,
     whyRelevant: String,
     caution: String,
-    warnings: List[String]
+    warnings: List[String],
+    originalAbstract: String = "",
+    labels: List[String] = Nil
 ) derives ReadWriter
 
 final case class LiteratureDiscoveryResult(
@@ -99,7 +101,9 @@ final case class PreservedPaper(
     shelfStatus: String = "reference",
     citationCheckedAt: String = "",
     questionLinks: List[PaperQuestionLink] = Nil,
-    localPdfPath: String = ""
+    localPdfPath: String = "",
+    originalAbstract: String = "",
+    labels: List[String] = Nil
 ) derives ReadWriter:
   /** M:N links to Research Questions, transparently migrating legacy single-rqId rows. */
   def effectiveQuestionLinks: List[PaperQuestionLink] =

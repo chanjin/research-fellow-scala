@@ -176,3 +176,98 @@ class CitationAndPaperBindingSpec extends munit.FunSuite:
     assertEquals(card.citation.doi, "10.48550/arXiv.2403.11322")
     assertEquals(card.citation.authors, List("Yiran Wu", "Qingyun Wu"))
     assertEquals(card.citation.documentId, intake.document.documentId)
+
+  test("HTML paper link intake caches readable text, attaches arXiv URLs, extracts Abstract, and syncs BibTeX"):
+    val tempData = Files.createTempDirectory("rf-html-intake-")
+    val stubLlm = new LlmClient:
+      override def generate(prompt: String, modelOverride: Option[String]): Either[String, String] = Left("unused")
+      override def checkHealth(): Either[String, String]                                         = Right("stub")
+    val stubCitation = new CitationLookupService:
+      override def resolve(doc: ExtractedDocument, inferred: InferredBibliographicMetadata): ResolvedCitation =
+        ResolvedCitation(
+          title = "The Scaffold Effect in Coding Agents",
+          authors = List("Naman Vats", "Oleg Golev"),
+          publicationYear = "2026",
+          venue = "arXiv",
+          doi = "",
+          arxivId = "2607.22585",
+          sourceId = "arXiv:2607.22585",
+          abstractUrl = "https://arxiv.org/abs/2607.22585",
+          pdfUrl = "https://arxiv.org/pdf/2607.22585",
+          citationCount = Some(19),
+          citationSource = "OpenAlex",
+          lookupSource = "arxiv_id"
+        )
+
+    val app = ResearchFellowApp
+      .bootstrap(
+        projectRoot,
+        specsDir,
+        tempData,
+        llmClientOverride = Some(stubLlm),
+        citationLookupOverride = Some(stubCitation),
+        autoDownloadPdfs = false
+      )
+      .fold(err => fail(err), identity)
+
+    val readableHtmlBody =
+      """Abstract
+        |Coding agent leaderboards rank models while treating the surrounding harness as an unspecified constant.
+        |Across 300 controlled runs, harness choice causes up to 40x token variance.
+        |
+        |1. Introduction
+        |Agent harnesses determine tools, context management, and stopping criteria.""".stripMargin
+
+    val intake = app
+      .intakeHtmlContentToPaperShelf(
+        sourceUrl = "https://arxiv.org/html/2607.22585v1",
+        htmlTitle = "The Scaffold Effect in Coding Agents",
+        readableText = readableHtmlBody,
+        shelfStatus = "core"
+      )
+      .fold(err => fail(err), identity)
+
+    assertEquals(intake.paper.fullTextUrl, "https://arxiv.org/html/2607.22585v1")
+    assertEquals(intake.paper.intakeSource, "html_url")
+    assertEquals(intake.paper.shelfStatus, "core")
+    assertEquals(intake.paper.abstractOrSummary, "")
+    assert(intake.paper.extractedDocumentId.isDefined)
+    assert(intake.paper.originalAbstract.contains("40x token variance"))
+    assert(Files.isRegularFile(app.bibFilePath))
+
+    // Proceed immediately into external LLM paper summary workflow (m1_paper_summary)
+    val sumRun = app
+      .startPaperResummary(intake.paper.paperId, modeOverride = Some(ExecutionMode.ExternalManual))
+      .fold(err => fail(err), identity)
+    assertEquals(sumRun.status, RunStatus.AwaitingExternalLlm)
+    val promptText = sumRun.pending.get.obj("prompt").str
+    assert(promptText.contains("40x token variance"), "Rendered m1_paper_summary prompt should include cached HTML full text")
+
+    val summaryJson =
+      """{
+        |  "overview": "코딩 에이전트 평가에서 하네스 선택이 토큰 비용과 실패 패턴을 지배함을 실증.",
+        |  "background": ["하네스 정의: 도구·컨텍스트·종료 조건을 제어하는 외부 스캐폴드"],
+        |  "methodology": ["벤치마크: Terminal-Bench Pro 50개 태스크 통제 교차 실험"],
+        |  "key_findings": ["토큰 비용: 동일 모델에서 하네스별 최대 40배 차이"],
+        |  "conclusions": ["평가 단위 전환: 하네스-모델 쌍 기준 평가 권고"],
+        |  "quick_take": ["하네스 선택이 토큰 비용 최대 40배 격차 유발", "실패 지문은 모델보다 하네스에 종속"],
+        |  "caution": "50개 태스크 하위 집합 기준 실험",
+        |  "labels": ["Coding Agent", "agent_harness", "coding agent", "Evaluation", "Token Efficiency", "Benchmark", "Failure Analysis", "LLM", "Extra Label 8"]
+        |}""".stripMargin
+
+    val completedSum = app.engine.resumeWithExternalLlm(sumRun.runId, summaryJson).fold(err => fail(err), identity)
+    assertEquals(completedSum.status, RunStatus.Completed)
+
+    val updated = app.stateStore.getPreservedPaper(intake.paper.paperId).get
+    assert(updated.abstractOrSummary.contains("최대 40배 차이"))
+    assert(updated.quickTake.contains("하네스 선택이 토큰 비용 최대 40배 격차 유발"))
+    assertEquals(
+      updated.labels,
+      List("coding agent", "agent harness", "evaluation", "token efficiency", "benchmark", "failure analysis", "llm")
+    )
+    assertEquals(updated.labels.size, 7)
+    val bibContent = Files.readString(app.bibFilePath)
+    assert(bibContent.contains("abstract = {"))
+    assert(bibContent.contains("annote = {"))
+    assert(bibContent.contains("최대 40배 차이"))
+    assert(bibContent.contains("keywords = {coding agent, agent harness"))

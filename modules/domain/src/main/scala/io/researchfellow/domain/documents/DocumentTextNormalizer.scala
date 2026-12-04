@@ -131,6 +131,31 @@ object DocumentTextNormalizer:
 
     InferredBibliographicMetadata(title = title, authors = authors.toList.distinct, publicationYear = year)
 
+  /**
+   * Deterministically extract the original Abstract section from the opening pages of a PDF/HTML document.
+   */
+  def extractAbstractFromDocument(doc: ExtractedDocument): Option[String] =
+    val opening = doc.pages.take(2).map(_.text).mkString("\n\n").take(12000)
+    extractAbstractFromText(opening)
+
+  def extractAbstractFromText(text: String): Option[String] =
+    val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    val startMatcher = Pattern
+      .compile("""(?im)(?:^|\n|\s{2,})(?:#{1,3}\s*)?abstract\s*[:.\-—]?\s+""")
+      .matcher(normalized)
+    if !startMatcher.find() then None
+    else
+      val afterHeading = normalized.substring(startMatcher.end()).trim
+      val stopMatcher = Pattern
+        .compile("""(?im)(?:^|\n|\s{2,})(?:(?:#{1,3}\s*)?(?:1\.?\s+introduction|i\.?\s+introduction|introduction\b|keywords\b|index terms\b|ccs concepts\b|categories and subject descriptors\b))""")
+        .matcher(afterHeading)
+      val candidateRaw =
+        if stopMatcher.find() && stopMatcher.start() >= 60 then afterHeading.substring(0, stopMatcher.start())
+        else afterHeading.take(2500)
+
+      val cleaned = candidateRaw.replaceAll("""\s+""", " ").trim
+      if cleaned.length >= 60 then Some(cleaned.take(3000)) else None
+
   def stemName(fileName: String): String =
     val base = Option(Paths.get(fileName).getFileName).map(_.toString).getOrElse(fileName)
     val dot  = base.lastIndexOf('.')

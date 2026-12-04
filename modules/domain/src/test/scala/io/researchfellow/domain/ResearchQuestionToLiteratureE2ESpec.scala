@@ -30,6 +30,7 @@ class ResearchQuestionToLiteratureE2ESpec extends munit.FunSuite:
       |      "pdf_url": "https://arxiv.org/pdf/2403.11322",
       |      "landing_url": "https://arxiv.org/abs/2403.11322",
       |      "source_id": "arXiv:2403.11322",
+      |      "original_abstract": "We propose StateFlow, modeling complex LLM tasks as explicit finite state machines.",
       |      "abstract_or_summary": "유한 상태 머신 기반 워크플로우로 LLM 태스크를 제어하는 논문입니다.",
       |      "citation_count": 64,
       |      "citation_source": "Semantic Scholar",
@@ -184,6 +185,8 @@ class ResearchQuestionToLiteratureE2ESpec extends munit.FunSuite:
     val preserved = app.stateStore.listPreservedPapers()
     assertEquals(preserved.size, 1)
     assertEquals(preserved.head.title, "StateFlow: Enhancing LLM Task-Solving through State-Driven Workflows")
+    assertEquals(preserved.head.originalAbstract, "We propose StateFlow, modeling complex LLM tasks as explicit finite state machines.")
+    assert(app.exportBibTeX(paperIdOpt = Some(preserved.head.paperId)).contains("abstract = {We propose StateFlow"))
     assert(preserved.head.citationCheckedAt.matches("""\d{2}\.\d{2}"""), s"Expected YY.MM date, got ${preserved.head.citationCheckedAt}")
     assertEquals(app.stateStore.listResearchQuestions().head.status, "explored")
 

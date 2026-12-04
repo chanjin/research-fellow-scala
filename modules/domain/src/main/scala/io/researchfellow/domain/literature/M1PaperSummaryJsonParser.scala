@@ -1,12 +1,15 @@
 package io.researchfellow.domain.literature
 
+import io.researchfellow.domain.model.LabelNormalizer
 import io.researchfellow.engine.llm.LlmOutputParser
 import upickle.default.*
 
 final case class StructuredPaperSummary(
     formattedSummary: String,
     quickTake: String,
-    caution: String
+    caution: String,
+    originalAbstract: String = "",
+    labels: List[String] = Nil
 ) derives ReadWriter
 
 class M1PaperSummaryJsonParser extends LlmOutputParser:
@@ -28,8 +31,10 @@ class M1PaperSummaryJsonParser extends LlmOutputParser:
             val methodology = parseStringList(m.get("methodology"))
             val findings    = parseStringList(m.get("key_findings"))
             val conclusions = parseStringList(m.get("conclusions"))
-            val quickTakes  = parseStringList(m.get("quick_take")).take(3)
-            val caution     = parseStringList(m.get("caution")).mkString(" / ")
+            val quickTakes       = parseStringList(m.get("quick_take")).take(3)
+            val caution          = parseStringList(m.get("caution")).mkString(" / ")
+            val originalAbstract = optStr(m, "original_abstract")
+            val labels           = LabelNormalizer.normalizeList(parseLabels(m.get("labels")), maxCount = 7)
 
             val sections = scala.collection.mutable.ListBuffer.empty[String]
             if overview.nonEmpty then sections += s"• 개요: $overview"
@@ -53,7 +58,9 @@ class M1PaperSummaryJsonParser extends LlmOutputParser:
                 StructuredPaperSummary(
                   formattedSummary = fullSummary,
                   quickTake = quickTakes.mkString("\n"),
-                  caution = caution
+                  caution = caution,
+                  originalAbstract = originalAbstract,
+                  labels = labels
                 )
               )
           case _ =>
@@ -82,4 +89,9 @@ class M1PaperSummaryJsonParser extends LlmOutputParser:
   private def parseStringList(vOpt: Option[ujson.Value]): List[String] = vOpt match
     case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).toList
     case Some(ujson.Str(s))  => s.replace("\r\n", "\n").split("\n").map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).toList
+    case _                   => Nil
+
+  private def parseLabels(vOpt: Option[ujson.Value]): List[String] = vOpt match
+    case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).flatMap(_.split("""[,;]""")).map(_.trim).filter(_.nonEmpty).toList
+    case Some(ujson.Str(s))  => s.split("""[,;\n]""").map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).toList
     case _                   => Nil

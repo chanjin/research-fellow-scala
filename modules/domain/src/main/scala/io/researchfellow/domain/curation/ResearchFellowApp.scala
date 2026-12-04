@@ -29,12 +29,14 @@ final case class ResearchFellowApp(
     stateStore: ResearchStateStore,
     documentExtractor: CachedCompositeDocumentExtractor,
     pdfArchiveDir: Path,
+    bibFilePath: Path,
     arxivHtmlResolver: ArxivHtmlResolver,
     citationLookup: CitationLookupService,
     cardRetriever: SemanticCardRetriever,
     policy: LlmExecutionPolicy,
     llmClient: LlmClient,
-    literatureProviders: Map[String, LiteratureSearchProvider]
+    literatureProviders: Map[String, LiteratureSearchProvider],
+    autoDownloadPdfs: Boolean = true
 ):
   /**
    * Paper-first intake:
@@ -47,7 +49,8 @@ final case class ResearchFellowApp(
       content: Array[Byte],
       titleOverride: String = "",
       assetType: String = "paper",
-      shelfStatus: String = "reference"
+      shelfStatus: String = "reference",
+      rqIdOpt: Option[String] = None
   ): Either[String, PaperIntakeResult] =
     documentExtractor.extract(fileName, content).map { doc =>
       val inferred = DocumentTextNormalizer.inferBibliographicMetadata(doc)
@@ -85,7 +88,13 @@ final case class ResearchFellowApp(
         )
         .getOrElse(existing.map(_.fullTextUrl).getOrElse(""))
 
-      val paper = PreservedPaper(
+      val extractedAbstract = DocumentTextNormalizer
+        .extractAbstractFromDocument(doc)
+        .orElse(Option(resolved.originalAbstract).filter(_.nonEmpty))
+        .orElse(existing.map(_.originalAbstract).filter(_.nonEmpty))
+        .getOrElse("")
+
+      val basePaper = PreservedPaper(
         paperId = paperId,
         rqId = existing.map(_.rqId).getOrElse(""),
         intentId = existing.map(_.intentId).getOrElse(""),
@@ -97,7 +106,7 @@ final case class ResearchFellowApp(
         fullTextUrl = resolvedHtmlUrl,
         pdfUrl = if resolved.pdfUrl.nonEmpty then resolved.pdfUrl else existing.map(_.pdfUrl).getOrElse(""),
         landingUrl = existing.map(_.landingUrl).getOrElse(""),
-        abstractOrSummary = existing.map(_.abstractOrSummary).filter(_.nonEmpty).getOrElse(doc.pages.headOption.map(_.text.take(600)).getOrElse("")),
+        abstractOrSummary = existing.map(_.abstractOrSummary).filter(_.nonEmpty).getOrElse(""),
         citationCount = resolved.citationCount.orElse(existing.flatMap(_.citationCount)),
         citationSource = if resolved.citationSource.nonEmpty then resolved.citationSource else existing.map(_.citationSource).getOrElse(""),
         relevanceScore = existing.map(_.relevanceScore).getOrElse(100),
@@ -115,12 +124,234 @@ final case class ResearchFellowApp(
         shelfStatus = shelfStatus,
         citationCheckedAt = if resolved.citationCount.isDefined then CitationDate.currentYearMonth() else "",
         questionLinks = existing.map(_.effectiveQuestionLinks).getOrElse(Nil),
-        localPdfPath = storedPdfPath
+        localPdfPath = storedPdfPath,
+        originalAbstract = extractedAbstract,
+        labels = existing.map(_.labels).getOrElse(Nil)
       )
 
+      val paper = rqIdOpt.map(_.trim).filter(_.nonEmpty) match
+        case Some(rid) =>
+          val rqTitle = stateStore.listResearchQuestions(500).find(_.rqId == rid).map(_.title).getOrElse("")
+          basePaper.withMergedQuestionLink(PaperQuestionLink(rid, rqTitle, "", "", 90, now))
+        case None => basePaper
+
       stateStore.savePreservedPapers(List(paper))
+      syncBibFile()
       PaperIntakeResult(paper, doc, resolved)
     }
+
+  /**
+   * Register a paper directly from an HTML link (e.g. `https://arxiv.org/html/...`, `https://arxiv.org/abs/...`, or public article HTML):
+   * 1) Fetch & clean readable HTML text (caching in `data/extracted_documents/`)
+   * 2) Resolve citation metadata (URL arXiv/DOI + Crossref/arXiv/OpenAlex) & original Abstract
+   * 3) Upsert onto Paper Shelf and sync `data/research_fellow.bib`
+   */
+  def intakeHtmlUrlToPaperShelf(
+      rawUrl: String,
+      titleOverride: String = "",
+      assetType: String = "paper",
+      shelfStatus: String = "reference",
+      rqIdOpt: Option[String] = None
+  ): Either[String, PaperIntakeResult] =
+    val trimmedUrl = rawUrl.trim
+    if !(trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://")) then
+      Left("유효한 http:// 또는 https:// HTML 링크를 입력하세요.")
+    else
+      // If user pasted an arXiv /abs/ URL, automatically upgrade to /html/ if available for full text
+      val urlArxivOpt = CitationIdentifiers.extractArxivId(trimmedUrl)
+      val targetUrl =
+        if trimmedUrl.toLowerCase.contains("arxiv.org/abs/") then
+          arxivHtmlResolver.resolveHtmlUrl("", trimmedUrl, "", "").getOrElse(trimmedUrl)
+        else trimmedUrl
+
+      io.researchfellow.domain.documents.HtmlDocumentFetcher
+        .fetchReadableMarkdown(targetUrl)
+        .flatMap { case (htmlTitle, readableText) =>
+          intakeHtmlContentToPaperShelf(
+            sourceUrl = targetUrl,
+            htmlTitle = htmlTitle,
+            readableText = readableText,
+            urlArxivOpt = urlArxivOpt,
+            titleOverride = titleOverride,
+            assetType = assetType,
+            shelfStatus = shelfStatus,
+            rqIdOpt = rqIdOpt
+          )
+        }
+
+  def intakeHtmlContentToPaperShelf(
+      sourceUrl: String,
+      htmlTitle: String,
+      readableText: String,
+      urlArxivOpt: Option[String] = None,
+      titleOverride: String = "",
+      assetType: String = "paper",
+      shelfStatus: String = "reference",
+      rqIdOpt: Option[String] = None
+  ): Either[String, PaperIntakeResult] =
+    val arxivOpt   = urlArxivOpt.orElse(CitationIdentifiers.extractArxivId(sourceUrl))
+    val cleanArxiv = arxivOpt.map(_.replaceAll("""v\d+$""", ""))
+    val headerLines = List(
+      Option.when(htmlTitle.nonEmpty)(s"# $htmlTitle"),
+      Some(s"Source URL: $sourceUrl"),
+      arxivOpt.map(id => s"arXiv:$id")
+    ).flatten.mkString("\n")
+    val docPayload = (headerLines + "\n\n" + readableText).getBytes(StandardCharsets.UTF_8)
+    val safeName   = cleanArxiv.map(id => s"arxiv-$id-html.md").getOrElse("web-paper-html.md")
+
+    documentExtractor.extract(safeName, docPayload).map { doc =>
+      val inferred = DocumentTextNormalizer.inferBibliographicMetadata(doc)
+      val inferredWithHtmlTitle =
+        if htmlTitle.trim.nonEmpty then inferred.copy(title = htmlTitle.trim) else inferred
+      val resolved = citationLookup.resolve(doc, inferredWithHtmlTitle)
+
+      val finalTitle =
+        if titleOverride.trim.nonEmpty then titleOverride.trim
+        else if resolved.title.nonEmpty && resolved.title != doc.documentId then resolved.title
+        else if htmlTitle.trim.nonEmpty then htmlTitle.trim
+        else inferred.title
+
+      val effectiveArxiv = Option(resolved.arxivId).filter(_.nonEmpty).orElse(cleanArxiv).getOrElse("")
+      val effectiveSourceId =
+        if resolved.sourceId.nonEmpty && !resolved.sourceId.startsWith("note-") then resolved.sourceId
+        else if effectiveArxiv.nonEmpty then s"arXiv:$effectiveArxiv"
+        else doc.documentId
+
+      val stableSeed =
+        if resolved.doi.nonEmpty then s"doi:${resolved.doi.toLowerCase}"
+        else if effectiveArxiv.nonEmpty then s"arxiv:${effectiveArxiv.toLowerCase}"
+        else s"url:${sourceUrl.toLowerCase}"
+
+      val paperId  = ResearchFellowApp.deterministicId("paper", stableSeed)
+      val existing = stateStore.getPreservedPaper(paperId)
+      val now      = LedgerStore.nowIso()
+
+      val resolvedAbstractUrl =
+        if resolved.abstractUrl.nonEmpty then resolved.abstractUrl
+        else if effectiveArxiv.nonEmpty then s"https://arxiv.org/abs/$effectiveArxiv"
+        else sourceUrl
+
+      val resolvedPdfUrl =
+        if resolved.pdfUrl.nonEmpty then resolved.pdfUrl
+        else if effectiveArxiv.nonEmpty then s"https://arxiv.org/pdf/$effectiveArxiv"
+        else existing.map(_.pdfUrl).getOrElse("")
+
+      val extractedAbstract = DocumentTextNormalizer
+        .extractAbstractFromDocument(doc)
+        .orElse(Option(resolved.originalAbstract).filter(_.nonEmpty))
+        .orElse(existing.map(_.originalAbstract).filter(_.nonEmpty))
+        .getOrElse("")
+
+      val lookupSourceLabel =
+        if resolved.lookupSource == "inferred_from_pdf" then "html_url" else resolved.lookupSource
+
+      val basePaper = PreservedPaper(
+        paperId = paperId,
+        rqId = existing.map(_.rqId).getOrElse(""),
+        intentId = existing.map(_.intentId).getOrElse(""),
+        title = finalTitle,
+        authors = if resolved.authors.nonEmpty then resolved.authors else existing.map(_.authors).getOrElse(Nil),
+        publicationYear = if resolved.publicationYear.nonEmpty then resolved.publicationYear else existing.map(_.publicationYear).getOrElse(""),
+        sourceId = effectiveSourceId,
+        abstractUrl = resolvedAbstractUrl,
+        fullTextUrl = sourceUrl,
+        pdfUrl = resolvedPdfUrl,
+        landingUrl = sourceUrl,
+        abstractOrSummary = existing.map(_.abstractOrSummary).filter(_.nonEmpty).getOrElse(""),
+        citationCount = resolved.citationCount.orElse(existing.flatMap(_.citationCount)),
+        citationSource = if resolved.citationSource.nonEmpty then resolved.citationSource else existing.map(_.citationSource).getOrElse(""),
+        relevanceScore = existing.map(_.relevanceScore).getOrElse(100),
+        quickTake = existing.map(_.quickTake).getOrElse(""),
+        whyRelevant = existing.map(_.whyRelevant).getOrElse(""),
+        caution = existing.map(_.caution).getOrElse(resolved.notes.mkString(" ")),
+        preservedAt = existing.map(_.preservedAt).getOrElse(now),
+        extractedDocumentId = Some(doc.documentId),
+        extractedFileName = Some(doc.fileName),
+        venue = if resolved.venue.nonEmpty then resolved.venue else existing.map(_.venue).getOrElse(""),
+        doi = if resolved.doi.nonEmpty then resolved.doi else existing.map(_.doi).getOrElse(""),
+        citationLookupSource = lookupSourceLabel,
+        assetType = assetType,
+        intakeSource = "html_url",
+        shelfStatus = shelfStatus,
+        citationCheckedAt = if resolved.citationCount.isDefined then CitationDate.currentYearMonth() else "",
+        questionLinks = existing.map(_.effectiveQuestionLinks).getOrElse(Nil),
+        localPdfPath = existing.map(_.localPdfPath).getOrElse(""),
+        originalAbstract = extractedAbstract,
+        labels = existing.map(_.labels).getOrElse(Nil)
+      )
+
+      val withRq = rqIdOpt.map(_.trim).filter(_.nonEmpty) match
+        case Some(rid) =>
+          val rqTitle = stateStore.listResearchQuestions(500).find(_.rqId == rid).map(_.title).getOrElse("")
+          basePaper.withMergedQuestionLink(PaperQuestionLink(rid, rqTitle, "", "", 90, now))
+        case None => basePaper
+
+      val withCitations =
+        if withRq.citationCount.isEmpty then citationLookup.enrichCitationCount(withRq)
+        else withRq
+
+      val finalPaper =
+        if autoDownloadPdfs && withCitations.pdfUrl.nonEmpty && withCitations.localPdfPath.isEmpty then
+          val targetPdf = pdfArchiveDir.resolve(s"$paperId.pdf")
+          PdfDownloader.downloadToFile(withCitations.pdfUrl, targetPdf) match
+            case Right(_) => withCitations.copy(localPdfPath = targetPdf.toAbsolutePath.toString)
+            case Left(_)  => withCitations
+        else withCitations
+
+      stateStore.savePreservedPapers(List(finalPaper))
+      syncBibFile()
+      PaperIntakeResult(finalPaper, doc, resolved)
+    }
+
+  /** Deterministically extract original Abstract from cached PDF/HTML text or arXiv/Crossref if missing. */
+  def ensureOriginalAbstract(paper: PreservedPaper): PreservedPaper =
+    if paper.originalAbstract.trim.nonEmpty then paper
+    else
+      val fromDoc = paper.extractedDocumentId
+        .flatMap(documentExtractor.loadCachedById)
+        .flatMap(DocumentTextNormalizer.extractAbstractFromDocument)
+      val resolved = fromDoc.orElse(citationLookup.fetchOriginalAbstract(paper))
+      resolved match
+        case Some(absText) =>
+          val updated = paper.copy(originalAbstract = absText)
+          stateStore.savePreservedPapers(List(updated))
+          updated
+        case None => paper
+
+  /** Regenerate `data/research_fellow.bib` from all Paper Shelf papers for BibDesk. */
+  def syncBibFile(): Path =
+    val allPapers   = stateStore.listPreservedPapers(500)
+    val rqTitleById = stateStore.listResearchQuestions(500).map(r => r.rqId -> r.title).toMap
+    BibDeskExporter.writeBibFile(allPapers, rqTitleById, bibFilePath)
+    bibFilePath
+
+  private def selectPapersForBibExport(
+      rqIdOpt: Option[String],
+      paperIdOpt: Option[String]
+  ): (List[PreservedPaper], Map[String, String]) =
+    val rqTitleById = stateStore.listResearchQuestions(500).map(r => r.rqId -> r.title).toMap
+    val rawSelected = paperIdOpt.filter(_.nonEmpty) match
+      case Some(pid) => stateStore.getPreservedPaper(pid).toList
+      case None =>
+        val all = stateStore.listPreservedPapers(500)
+        rqIdOpt.filter(_.nonEmpty) match
+          case Some(rid) => all.filter(_.effectiveQuestionLinks.exists(_.rqId == rid))
+          case None      => all
+    val enriched = rawSelected.map(ensureOriginalAbstract)
+    syncBibFile()
+    (enriched, rqTitleById)
+
+  def exportBibTeX(rqIdOpt: Option[String] = None, paperIdOpt: Option[String] = None): String =
+    val (papers, rqTitleById) = selectPapersForBibExport(rqIdOpt, paperIdOpt)
+    BibDeskExporter.renderBibFileContent(papers, rqTitleById)
+
+  def sendToBibDesk(
+      rqIdOpt: Option[String] = None,
+      paperIdOpt: Option[String] = None
+  ): Either[String, BibDeskSendResult] =
+    val (papers, rqTitleById) = selectPapersForBibExport(rqIdOpt, paperIdOpt)
+    val entries               = BibDeskExporter.renderAll(papers, rqTitleById)
+    BibDeskBridge.sendEntries(entries)
 
   /** Download the paper's `pdfUrl` into `data/pdfs/<paperId>.pdf` and extract/cache text immediately. */
   def downloadAndAttachPdf(paperId: String): Either[String, PreservedPaper] =
@@ -134,9 +365,13 @@ final case class ResearchFellowApp(
       val updated = paper.copy(
         localPdfPath = targetPath.toAbsolutePath.toString,
         extractedDocumentId = extractedOpt.map(_.documentId).orElse(paper.extractedDocumentId),
-        extractedFileName = extractedOpt.map(_.fileName).orElse(paper.extractedFileName)
+        extractedFileName = extractedOpt.map(_.fileName).orElse(paper.extractedFileName),
+        originalAbstract =
+          if paper.originalAbstract.nonEmpty then paper.originalAbstract
+          else extractedOpt.flatMap(DocumentTextNormalizer.extractAbstractFromDocument).getOrElse("")
       )
       stateStore.savePreservedPapers(List(updated))
+      syncBibFile()
       updated
 
   /** Best-effort live citation count refresh via OpenAlex / Crossref / Semantic Scholar, recording YY.MM timestamp. */
@@ -370,6 +605,7 @@ object ResearchFellowApp:
       val cardStore         = new KnowledgeCardStore(dataDir.resolve("knowledge_cards.jsonl"))
       val documentExtractor = new CachedCompositeDocumentExtractor(dataDir.resolve("extracted_documents"))
       val pdfArchiveDir     = dataDir.resolve("pdfs")
+      val bibFilePath       = dataDir.resolve("research_fellow.bib")
       Files.createDirectories(pdfArchiveDir)
       val arxivHtmlResolver = arxivHtmlResolverOverride.getOrElse(
         if autoDownloadPdfs then new LiveArxivHtmlResolver() else DisabledArxivHtmlResolver
@@ -639,7 +875,9 @@ object ResearchFellowApp:
                     quickTake = if existing.quickTake.nonEmpty then existing.quickTake else c.quickTake,
                     citationCount = c.citationCount.orElse(existing.citationCount),
                     citationSource = if c.citationCount.isDefined then c.citationSource else existing.citationSource,
-                    citationCheckedAt = if c.citationCount.isDefined then nowYm else existing.citationCheckedAt
+                    citationCheckedAt = if c.citationCount.isDefined then nowYm else existing.citationCheckedAt,
+                    originalAbstract = if existing.originalAbstract.nonEmpty then existing.originalAbstract else c.originalAbstract,
+                    labels = LabelNormalizer.normalizeList(existing.labels ++ c.labels, maxCount = 7)
                   )
                   .withMergedQuestionLink(newLink)
               case None =>
@@ -668,7 +906,9 @@ object ResearchFellowApp:
                   intakeSource = "literature_discovery",
                   shelfStatus = "reference",
                   citationCheckedAt = if c.citationCount.isDefined then nowYm else "",
-                  questionLinks = List(newLink)
+                  questionLinks = List(newLink),
+                  originalAbstract = c.originalAbstract,
+                  labels = LabelNormalizer.normalizeList(c.labels, maxCount = 7)
                 )
 
             val withHtmlUrl =
@@ -683,21 +923,38 @@ object ResearchFellowApp:
               if withHtmlUrl.citationCount.isEmpty then citationLookup.enrichCitationCount(withHtmlUrl)
               else withHtmlUrl
 
-            if autoDownloadPdfs && withCitations.pdfUrl.nonEmpty && withCitations.localPdfPath.isEmpty then
-              val targetPdf = pdfArchiveDir.resolve(s"$paperId.pdf")
-              PdfDownloader.downloadToFile(withCitations.pdfUrl, targetPdf) match
-                case Right(bytes) =>
-                  val extractedOpt = documentExtractor.extract(s"$paperId.pdf", bytes).toOption
-                  withCitations.copy(
-                    localPdfPath = targetPdf.toAbsolutePath.toString,
-                    extractedDocumentId = extractedOpt.map(_.documentId).orElse(withCitations.extractedDocumentId),
-                    extractedFileName = extractedOpt.map(_.fileName).orElse(withCitations.extractedFileName)
-                  )
-                case Left(_) => withCitations
-            else withCitations
+            val withLocalPdf =
+              if autoDownloadPdfs && withCitations.pdfUrl.nonEmpty && withCitations.localPdfPath.isEmpty then
+                val targetPdf = pdfArchiveDir.resolve(s"$paperId.pdf")
+                PdfDownloader.downloadToFile(withCitations.pdfUrl, targetPdf) match
+                  case Right(bytes) =>
+                    val extractedOpt = documentExtractor.extract(s"$paperId.pdf", bytes).toOption
+                    val absFromPdf   = extractedOpt.flatMap(DocumentTextNormalizer.extractAbstractFromDocument)
+                    withCitations.copy(
+                      localPdfPath = targetPdf.toAbsolutePath.toString,
+                      extractedDocumentId = extractedOpt.map(_.documentId).orElse(withCitations.extractedDocumentId),
+                      extractedFileName = extractedOpt.map(_.fileName).orElse(withCitations.extractedFileName),
+                      originalAbstract =
+                        if withCitations.originalAbstract.nonEmpty then withCitations.originalAbstract
+                        else absFromPdf.getOrElse("")
+                    )
+                  case Left(_) => withCitations
+              else withCitations
+
+            if withLocalPdf.originalAbstract.nonEmpty then withLocalPdf
+            else
+              citationLookup
+                .fetchOriginalAbstract(withLocalPdf)
+                .map(abs => withLocalPdf.copy(originalAbstract = abs))
+                .getOrElse(withLocalPdf)
           }
 
           stateStore.savePreservedPapers(preserved)
+          BibDeskExporter.writeBibFile(
+            stateStore.listPreservedPapers(500),
+            stateStore.listResearchQuestions(500).map(r => r.rqId -> r.title).toMap,
+            bibFilePath
+          )
           if intentId.nonEmpty then stateStore.markCurationIntentCompleted(intentId)
           if rqId.nonEmpty then stateStore.markResearchQuestionExplored(rqId)
 
@@ -728,9 +985,21 @@ object ResearchFellowApp:
         override def execute(ctx: StepExecutionContext): CapabilityResult =
           val paperId = ctx.state.get("paper_id").map(_.str).getOrElse("")
           val parsed  = read[StructuredPaperSummary](ctx.state("summary_payload"))
-          stateStore.updatePaperSummary(paperId, parsed.formattedSummary, parsed.quickTake, parsed.caution) match
+          stateStore.updatePaperSummary(
+            paperId,
+            parsed.formattedSummary,
+            parsed.quickTake,
+            parsed.caution,
+            parsed.originalAbstract,
+            parsed.labels
+          ) match
             case None => CapabilityResult.Failed(s"Paper '$paperId' not found on Paper Shelf")
             case Some(updated) =>
+              BibDeskExporter.writeBibFile(
+                stateStore.listPreservedPapers(500),
+                stateStore.listResearchQuestions(500).map(r => r.rqId -> r.title).toMap,
+                bibFilePath
+              )
               CapabilityResult.Produced(
                 values = Map(
                   "updated_paper"  -> writeJs(updated),
@@ -769,7 +1038,7 @@ object ResearchFellowApp:
         ledger = ledger
       )
 
-      ResearchFellowApp(engine, ledger, cardStore, stateStore, documentExtractor, pdfArchiveDir, arxivHtmlResolver, citationLookup, cardRetriever, policy, llmClient, providers)
+      ResearchFellowApp(engine, ledger, cardStore, stateStore, documentExtractor, pdfArchiveDir, bibFilePath, arxivHtmlResolver, citationLookup, cardRetriever, policy, llmClient, providers, autoDownloadPdfs)
 
   def deterministicId(prefix: String, seed: String): String =
     val digest = MessageDigest

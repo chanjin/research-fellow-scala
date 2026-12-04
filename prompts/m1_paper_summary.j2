@@ -21,6 +21,8 @@ REQUIREMENTS
   5. `conclusions`: 결론 및 제언 — JSON array of 2–3 concise bullet items (`평가/설계 제언: ...`).
 - `quick_take`: 1 to 3 concise Korean bullet takeaways (maximum 3 items).
 - `caution`: scope limits, benchmark boundaries, or verification cautions in concise Korean bullet/phrase style.
+- `labels`: JSON array of **at most 7** concise lowercase topic/method/domain labels describing this paper (e.g. `["coding agent", "agent harness", "evaluation", "token efficiency", "benchmark"]`). Use lowercase English terms (or concise domain terms), no duplicates, maximum 7 items.
+- `original_abstract`: (optional) the paper's original verbatim Abstract in its original language (usually English) if present in the source text; empty string `""` if unavailable.
 
 Return ONLY valid JSON with this exact schema. No commentary before or after the JSON.
 
@@ -49,5 +51,11 @@ Return ONLY valid JSON with this exact schema. No commentary before or after the
     "핵심 기여 2",
     "핵심 기여 3"
   ],
-  "caution": "적용 범위 및 검증 한계(개조식)"
+  "caution": "적용 범위 및 검증 한계(개조식)",
+  "labels": [
+    "label 1",
+    "label 2",
+    "label 3"
+  ],
+  "original_abstract": "Original paper abstract verbatim if available, else empty string"
 }

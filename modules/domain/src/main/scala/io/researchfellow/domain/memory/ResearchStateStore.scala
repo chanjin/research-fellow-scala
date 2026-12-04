@@ -1,6 +1,6 @@
 package io.researchfellow.domain.memory
 
-import io.researchfellow.domain.model.{CurationIntentRecord, PaperQuestionLink, PreservedPaper, ResearchQuestionRecord}
+import io.researchfellow.domain.model.{CurationIntentRecord, LabelNormalizer, PaperQuestionLink, PreservedPaper, ResearchQuestionRecord}
 import upickle.default.*
 
 import java.nio.file.{Files, Path}
@@ -169,7 +169,8 @@ class ResearchStateStore(dbPath: Path):
       fullTextUrl: String,
       shelfStatus: String,
       citationCountOpt: Option[Int] = None,
-      citationCheckedAt: String = ""
+      citationCheckedAt: String = "",
+      labelsOpt: Option[List[String]] = None
   ): Option[PreservedPaper] =
     getPreservedPaper(paperId).map { existing =>
       val updated = existing.copy(
@@ -184,7 +185,8 @@ class ResearchStateStore(dbPath: Path):
         shelfStatus = if shelfStatus.trim.nonEmpty then shelfStatus.trim else existing.shelfStatus,
         citationCount = citationCountOpt.orElse(existing.citationCount),
         citationSource = if citationCountOpt.isDefined && existing.citationSource.isEmpty then "manual" else existing.citationSource,
-        citationCheckedAt = if citationCountOpt.isDefined && citationCheckedAt.nonEmpty then citationCheckedAt else existing.citationCheckedAt
+        citationCheckedAt = if citationCountOpt.isDefined && citationCheckedAt.nonEmpty then citationCheckedAt else existing.citationCheckedAt,
+        labels = labelsOpt.map(ls => LabelNormalizer.normalizeList(ls, maxCount = 7)).getOrElse(existing.labels)
       )
       savePreservedPapers(List(updated))
       updated
@@ -194,13 +196,20 @@ class ResearchStateStore(dbPath: Path):
       paperId: String,
       formattedSummary: String,
       quickTake: String,
-      caution: String
+      caution: String,
+      originalAbstract: String = "",
+      labels: List[String] = Nil
   ): Option[PreservedPaper] =
     getPreservedPaper(paperId).map { existing =>
+      val normalizedLabels = LabelNormalizer.normalizeList(labels, maxCount = 7)
       val updated = existing.copy(
         abstractOrSummary = formattedSummary,
         quickTake = if quickTake.nonEmpty then quickTake else existing.quickTake,
-        caution = if caution.nonEmpty then caution else existing.caution
+        caution = if caution.nonEmpty then caution else existing.caution,
+        originalAbstract =
+          if existing.originalAbstract.trim.nonEmpty then existing.originalAbstract
+          else originalAbstract.trim,
+        labels = if normalizedLabels.nonEmpty then normalizedLabels else existing.labels
       )
       savePreservedPapers(List(updated))
       updated

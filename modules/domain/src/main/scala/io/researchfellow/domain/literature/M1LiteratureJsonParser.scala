@@ -1,6 +1,6 @@
 package io.researchfellow.domain.literature
 
-import io.researchfellow.domain.model.{LiteratureCandidate, LiteratureDiscoveryResult}
+import io.researchfellow.domain.model.{LabelNormalizer, LiteratureCandidate, LiteratureDiscoveryResult}
 import io.researchfellow.engine.llm.LlmOutputParser
 import upickle.default.*
 
@@ -95,6 +95,7 @@ class M1LiteratureJsonParser extends LlmOutputParser:
                 warnings += "검증 가능한 접근 URL이 비어 있습니다. 서재함 보존 전 실제 논문 존재 여부를 확인하세요."
 
               val abstractOrSummary = optStr(m, "abstract_or_summary").getOrElse("")
+              val originalAbstract  = optStr(m, "original_abstract").orElse(optStr(m, "abstract")).getOrElse("")
               if abstractOrSummary.isEmpty then
                 warnings += "abstract_or_summary가 비어 있습니다."
 
@@ -104,6 +105,7 @@ class M1LiteratureJsonParser extends LlmOutputParser:
               val quickTake      = parseQuickTakes(m.get("quick_take"))
               val whyRelevant    = optStr(m, "why_relevant").getOrElse("")
               val caution        = optStr(m, "caution").getOrElse("")
+              val labels         = LabelNormalizer.normalizeList(parseLabels(m.get("labels")), maxCount = 7)
 
               val candId = deterministicId("lit", s"$idx|$dedupKey")
 
@@ -124,7 +126,9 @@ class M1LiteratureJsonParser extends LlmOutputParser:
                 quickTake = quickTake,
                 whyRelevant = whyRelevant,
                 caution = caution,
-                warnings = warnings.toList
+                warnings = warnings.toList,
+                originalAbstract = originalAbstract,
+                labels = labels
               )
         case _ => ()
 
@@ -195,6 +199,11 @@ class M1LiteratureJsonParser extends LlmOutputParser:
         Some(if n.isWhole then n.toLong.toString else n.toString)
       case _ => None
     }
+
+  private def parseLabels(vOpt: Option[ujson.Value]): List[String] = vOpt match
+    case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).flatMap(_.split("""[,;]""")).map(_.trim).filter(_.nonEmpty).toList
+    case Some(ujson.Str(s))  => s.split("""[,;\n]""").map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).toList
+    case _                   => Nil
 
   private def optInt(m: collection.Map[String, ujson.Value], key: String): Option[Int] =
     m.get(key).flatMap {

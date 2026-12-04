@@ -343,12 +343,26 @@ object Views:
         ),
         div(cls := "paper-common-section")(
           div(cls := "section-tag")("공통 논문 정보 (질문 무관)"),
+          if p.labels.nonEmpty then
+            div(cls := "links-row", style := "margin-bottom:8px;")(
+              p.labels.map(lbl => span(cls := "tag")(s"#$lbl"))
+            )
+          else frag(),
           div(cls := "meta-block")(
             renderQuickTakeBlock(p.quickTake),
             if p.abstractOrSummary.nonEmpty then
               div(cls := "paper-summary-body")(
                 strong("논문 핵심 설명:"),
                 div(cls := "summary-paragraphs")(p.abstractOrSummary)
+              )
+            else
+              div(cls := "meta", style := "margin:6px 0;")(
+                "아직 외부 LLM 논문 요약이 생성되지 않았습니다. 아래 '외부 LLM 논문 요약 만들기' 버튼으로 개조식 요약을 생성할 수 있습니다."
+              ),
+            if p.originalAbstract.nonEmpty then
+              tag("details")(style := "margin-top:6px;")(
+                tag("summary")(cls := "meta", style := "cursor:pointer;")("원문 Abstract 보기"),
+                div(cls := "summary-paragraphs", style := "margin-top:6px;font-size:0.9rem;")(p.originalAbstract)
               )
             else frag(),
             if p.caution.nonEmpty then scalatags.Text.all.p(strong("참고/주의: "), p.caution) else frag()
@@ -429,6 +443,10 @@ object Views:
                 )
               )
             ),
+            div(cls := "field")(
+              label("논문 레이블 (쉼표 구분, 최대 7개 · 소문자 자동 정규화)"),
+              input(`type` := "text", name := "labels", value := p.labels.mkString(", "), placeholder := "예: coding agent, agent harness, evaluation")
+            ),
             input(`type` := "hidden", name := "source_id", value := p.sourceId),
             div(button(`type` := "submit", cls := "btn-ghost")("Citation 저장"))
           )
@@ -442,14 +460,21 @@ object Views:
             if p.abstractUrl.nonEmpty then a(href := p.abstractUrl, target := "_blank", cls := "btn-ghost")("Abstract ↗") else frag(),
             if p.pdfUrl.nonEmpty then a(href := p.pdfUrl, target := "_blank", cls := "btn-ghost")("외부 PDF ↗") else frag(),
             if p.landingUrl.nonEmpty && p.landingUrl != p.abstractUrl then a(href := p.landingUrl, target := "_blank", cls := "btn-ghost")("Landing ↗") else frag(),
-            p.extractedDocumentId.map(docId => span(cls := "pill pill-ok")(s"✓ 원문 추출됨 ($docId)"))
+            if p.extractedDocumentId.isDefined then span(cls := "pill pill-ok")(s"✓ 원문 추출됨 (${p.extractedDocumentId.get})") else frag(),
+            if p.originalAbstract.nonEmpty then span(cls := "pill pill-info")("✓ Abstract 추출됨") else frag()
           ),
           div(cls := "links-row")(
+            form(method := "post", action := s"/papers/${p.paperId}/send-bibdesk")(
+              button(`type` := "submit", cls := "btn-ghost")("BibDesk로 보내기")
+            ),
+            a(href := s"/papers/export.bib?paperId=${p.paperId}", cls := "btn-ghost")(".bib"),
             form(method := "post", action := s"/papers/${p.paperId}/refresh-citation")(
               button(`type` := "submit", cls := "btn-ghost")("인용수 조회")
             ),
             form(method := "post", action := s"/papers/${p.paperId}/resummarize")(
-              button(`type` := "submit", cls := "btn-ghost")("논문 요약 다시 만들기")
+              button(`type` := "submit", cls := "btn-ghost")(
+                if p.abstractOrSummary.nonEmpty then "논문 요약 다시 만들기" else "외부 LLM 논문 요약 만들기"
+              )
             ),
             if !ArxivHtmlResolver.isHtmlUrl(p.fullTextUrl) && CitationIdentifiers.extractArxivId(s"${p.sourceId} ${p.abstractUrl} ${p.pdfUrl}").isDefined then
               form(method := "post", action := s"/papers/${p.paperId}/resolve-html")(
@@ -500,34 +525,88 @@ object Views:
         notice.map(n => div(cls := "alert alert-ok")(n)),
         section(cls := "card")(
           div(cls := "card-header")(
-            h2("1. PDF / 논문 등록 → Citation 자동 조회 → 서재함 추가"),
+            h2("1. PDF 파일 또는 논문 HTML 링크 등록 → Citation 자동 조회 → 서재함 추가"),
             span(cls := "pill pill-info")("Crossref · OpenAlex · arXiv · PDFBox 3")
           ),
           p(cls := "muted")(
-            "PDF가 들어오면 원문 텍스트 추출 후 ",
-            strong("DOI / arXiv ID / 제목으로 Citation 서지 정보를 자동 조회해 먼저 서재함 논문을 생성"),
-            "합니다. 등록 자체는 지식카드를 만들지 않으며, 이후 아래 논문 카드에서 M1 지식카드 추출로 연결합니다."
+            "PDF 파일이나 공개 HTML 논문 링크(",
+            code("https://arxiv.org/html/..."),
+            ", ",
+            code("https://arxiv.org/abs/..."),
+            " 등)를 넣으면 원문 추출 · Citation 서지 조회 후 서재함에 등록하고, ",
+            strong("곧바로 외부 LLM 개조식 논문 요약 생성 단계로 이어집니다"),
+            "."
           ),
-          form(method := "post", action := "/papers/intake-pdf", enctype := "multipart/form-data", cls := "stack")(
-            div(cls := "row-3")(
+          div(cls := "grid-2")(
+            form(method := "post", action := "/papers/intake-pdf", enctype := "multipart/form-data", cls := "kcard stack-sm")(
+              h3("① PDF / TXT / MD 파일 업로드"),
               div(cls := "field")(
                 label(`for` := "shelf_pdf_file")("논문 파일 (.pdf, .txt, .md)"),
                 input(id := "shelf_pdf_file", name := "file", `type` := "file", accept := ".pdf,.txt,.md", required := true)
               ),
               div(cls := "field")(
-                label(`for` := "shelf_title_override")("제목 지정 (비우면 Citation 조회값 사용)"),
+                label(`for` := "shelf_title_override")("제목 지정 (비우면 Citation 자동 조회)"),
                 input(id := "shelf_title_override", name := "title_override", `type` := "text", placeholder := "자동 Citation 조회")
               ),
-              div(cls := "field")(
-                label(`for` := "shelf_status")("서재함 분류"),
-                select(id := "shelf_status", name := "shelf_status")(
-                  option(value := "reference", selected := true)("참고 문헌 (reference)"),
-                  option(value := "core")("핵심 문헌 (core)")
+              div(cls := "row-2")(
+                div(cls := "field")(
+                  label(`for` := "shelf_status")("서재함 분류"),
+                  select(id := "shelf_status", name := "shelf_status")(
+                    option(value := "reference", selected := true)("참고 문헌 (reference)"),
+                    option(value := "core")("핵심 문헌 (core)")
+                  )
+                ),
+                div(cls := "field")(
+                  label(`for` := "pdf_rq_id")("연결할 연구질문 (선택)"),
+                  select(id := "pdf_rq_id", name := "rq_id")(
+                    option(value := "")("연결 안 함 (공통)"),
+                    rqs.map(rq => option(value := rq.rqId)(rq.title))
+                  )
                 )
+              ),
+              input(`type` := "hidden", name := "auto_summarize_present", value := "1"),
+              label(cls := "checkbox-title", style := "font-size:0.9rem;font-weight:500;")(
+                input(`type` := "checkbox", name := "auto_summarize", value := "true", checked := true),
+                " 등록 직후 외부 LLM 논문 요약 생성 (m1_paper_summary)"
+              ),
+              div(cls := "actions")(
+                button(`type` := "submit", cls := "btn-primary-sm")("PDF 등록 & 외부 LLM 요약 →")
               )
             ),
-            div(cls := "actions")(
-              button(`type` := "submit", cls := "btn-primary")("PDF 추출 · Citation 조회 후 서재함에 등록 →")
+            form(method := "post", action := "/papers/intake-html", cls := "kcard stack-sm")(
+              h3("② 논문 HTML 링크로 등록"),
+              div(cls := "field")(
+                label(`for` := "shelf_html_url")("논문 HTML URL (arXiv HTML/abs 또는 공개 논문 페이지)"),
+                input(id := "shelf_html_url", name := "html_url", `type` := "text", required := true, placeholder := "https://arxiv.org/html/2607.22585v1")
+              ),
+              div(cls := "field")(
+                label(`for` := "html_title_override")("제목 지정 (비우면 자동 추출)"),
+                input(id := "html_title_override", name := "title_override", `type` := "text", placeholder := "자동 Citation / HTML 제목")
+              ),
+              div(cls := "row-2")(
+                div(cls := "field")(
+                  label(`for` := "html_shelf_status")("서재함 분류"),
+                  select(id := "html_shelf_status", name := "shelf_status")(
+                    option(value := "reference", selected := true)("참고 문헌 (reference)"),
+                    option(value := "core")("핵심 문헌 (core)")
+                  )
+                ),
+                div(cls := "field")(
+                  label(`for` := "html_rq_id")("연결할 연구질문 (선택)"),
+                  select(id := "html_rq_id", name := "rq_id")(
+                    option(value := "")("연결 안 함 (공통)"),
+                    rqs.map(rq => option(value := rq.rqId)(rq.title))
+                  )
+                )
+              ),
+              input(`type` := "hidden", name := "auto_summarize_present", value := "1"),
+              label(cls := "checkbox-title", style := "font-size:0.9rem;font-weight:500;")(
+                input(`type` := "checkbox", name := "auto_summarize", value := "true", checked := true),
+                " 등록 직후 외부 LLM 논문 요약 생성 (m1_paper_summary)"
+              ),
+              div(cls := "actions")(
+                button(`type` := "submit", cls := "btn-primary-sm")("HTML 등록 & 외부 LLM 요약 →")
+              )
             )
           )
         ),
@@ -538,6 +617,27 @@ object Views:
           )
         else
           div(cls := "stack")(
+            section(cls := "card")(
+              div(cls := "card-header")(
+                div(
+                  h3(s"BibDesk 연동 (서재함 총 ${papers.size}편)"),
+                  p(cls := "muted", style := "margin:0;")(
+                    code("data/research_fellow.bib"),
+                    " 파일이 자동 갱신됩니다. 원문 Abstract는 BibTeX ",
+                    code("abstract"),
+                    "에, 서재함 논문 요약·Quick Take는 BibDesk ",
+                    code("annote"),
+                    "(Annotate) 탭에 연결됩니다."
+                  )
+                ),
+                div(cls := "links-row")(
+                  a(href := "/papers/export.bib", cls := "btn-ghost")("전체 .bib 다운로드"),
+                  form(method := "post", action := "/papers/send-bibdesk")(
+                    button(`type` := "submit", cls := "btn-primary-sm")("전체 BibDesk로 보내기 →")
+                  )
+                )
+              )
+            ),
             rqGroups.map { case (rqId, rqTitle, groupPapers) =>
               section(cls := "card")(
                 div(cls := "card-header")(
@@ -546,7 +646,14 @@ object Views:
                     " ",
                     h2(style := "display:inline;margin-left:6px;")(s"$rqTitle (${groupPapers.size}편)")
                   ),
-                  code(rqId)
+                  div(cls := "links-row")(
+                    a(href := s"/papers/export.bib?rqId=$rqId", cls := "btn-ghost")("그룹 .bib"),
+                    form(method := "post", action := "/papers/send-bibdesk")(
+                      input(`type` := "hidden", name := "rq_id", value := rqId),
+                      button(`type` := "submit", cls := "btn-ghost")("그룹 BibDesk로 보내기")
+                    ),
+                    code(rqId)
+                  )
                 ),
                 div(cls := "stack alt-list")(
                   groupPapers.map(p => renderPaperCard(p, activeGroupRqId = Some(rqId)))
@@ -796,6 +903,7 @@ object Views:
           div(cls := "stack-sm")(
             waiting.map { r =>
               val title = r.context.get("intent_title")
+                .orElse(r.context.get("paper_title"))
                 .orElse(r.context.get("document_title"))
                 .orElse(r.context.get("question_title"))
                 .map(_.str)
@@ -811,6 +919,7 @@ object Views:
 
   def runDetailPage(run: WorkflowRunRecord): String =
     val runTitle = run.context.get("intent_title")
+      .orElse(run.context.get("paper_title"))
       .orElse(run.context.get("question_title"))
       .orElse(run.context.get("document_title"))
       .map(_.str)
@@ -834,10 +943,15 @@ object Views:
           else if isPaperSum then """외부 LLM이 출력한 논문 요약 JSON({ "overview": "...", "background": "...", "methodology": "...", "key_findings": [...], "conclusions": "...", "quick_take": [...] })을 붙여 넣으세요"""
           else "외부 LLM이 출력한 Title:/Claim:/Evidence:... 전체 텍스트를 붙여 넣으세요"
 
+        val paperIdOpt   = run.context.get("paper_id").flatMap(_.strOpt).filter(_.nonEmpty)
+
         div(cls := "stack")(
           div(cls := "alert alert-info")(
             strong(s"External LLM 경계에서 일시 정지됨 ($taskId): "),
-            message
+            message,
+            if isPaperSum && paperIdOpt.isDefined then
+              frag(" ", a(href := s"/papers?focusPaper=${paperIdOpt.get}#${paperIdOpt.get}", style := "margin-left:8px;")("서재함으로 바로 이동 (요약 나중에 생성) →"))
+            else frag()
           ),
           run.errorMessage.map(err => div(cls := "alert alert-error")(strong("검증 오류: "), err)),
           div(cls := "card")(
@@ -1010,10 +1124,18 @@ object Views:
         div(cls := "stack")(
           div(cls := "alert alert-ok")(strong("서재함 논문 요약 업데이트 완료! "), updatedPaper.title),
           div(cls := "card")(
+            if updatedPaper.labels.nonEmpty then
+              div(cls := "links-row", style := "margin-bottom:10px;")(
+                updatedPaper.labels.map(lbl => span(cls := "tag")(s"#$lbl"))
+              )
+            else frag(),
             renderQuickTakeBlock(updatedPaper.quickTake),
             div(cls := "summary-paragraphs", style := "margin-top:10px;")(updatedPaper.abstractOrSummary),
-            div(cls := "actions", style := "margin-top:16px;")(
-              a(href := s"/papers#${updatedPaper.paperId}", cls := "btn-primary")("서재함에서 업데이트된 논문 보기 →")
+            div(cls := "actions links-row", style := "margin-top:16px;")(
+              a(href := s"/papers?focusPaper=${updatedPaper.paperId}#${updatedPaper.paperId}", cls := "btn-primary")("서재함에서 업데이트된 논문 보기 →"),
+              form(method := "post", action := s"/papers/${updatedPaper.paperId}/curate")(
+                button(`type` := "submit", cls := "btn-ghost")("이 논문으로 M1 지식카드 추출 →")
+              )
             )
           )
         )
@@ -1385,6 +1507,7 @@ object Views:
   private def shortSourceLabel(raw: String): String = raw.trim.toLowerCase match
     case "external_llm_json"              => "from_llm"
     case "inferred_from_pdf"              => "from_pdf"
+    case "html_url"                       => "from_html"
     case "crossref_doi" | "crossref_title" => "from_crossref"
     case "arxiv_id"                       => "from_arxiv"
     case "manual_text"                    => "from_text"
@@ -1425,7 +1548,15 @@ object Views:
       |    "실패 패턴은 모델이 아닌 하네스 구조에 귀속되는 '실패 지문' 현상 확인",
       |    "에이전트 평가 단위를 '하네스–모델 쌍'으로 전환해야 함을 실증"
       |  ],
-      |  "caution": "터미널 기반 코딩 과제(50개) 중심 평가로 일반 사무·멀티모달 에이전트 일반화는 추가 검증 필요"
+      |  "caution": "터미널 기반 코딩 과제(50개) 중심 평가로 일반 사무·멀티모달 에이전트 일반화는 추가 검증 필요",
+      |  "labels": [
+      |    "coding agent",
+      |    "agent harness",
+      |    "evaluation",
+      |    "token efficiency",
+      |    "failure analysis",
+      |    "benchmark"
+      |  ]
       |}""".stripMargin
 
   private val jsHelpers =
@@ -1461,6 +1592,7 @@ object Views:
       |.stack-sm { display: flex; flex-direction: column; gap: 12px; }
       |.alt-list > .alt-item:nth-child(odd) { background: #ffffff; border-color: #d0d7de; }
       |.alt-list > .alt-item:nth-child(even) { background: #eef4fb; border-color: #bfd2e8; }
+      |.row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
       |.row-3 { display: grid; grid-template-columns: 1fr 0.75fr 1.6fr; gap: 12px; }
       |.field { display: flex; flex-direction: column; gap: 6px; }
       |.field-row { display: flex; justify-content: space-between; align-items: center; }

@@ -99,8 +99,14 @@ object Main extends cask.MainRoutes:
       file: cask.FormFile,
       title_override: String = "",
       asset_type: String = "paper",
-      shelf_status: String = "reference"
+      shelf_status: String = "reference",
+      rq_id: String = "",
+      auto_summarize: String = "",
+      auto_summarize_present: String = ""
   ): cask.Response[String] =
+    val shouldSummarize =
+      if auto_summarize_present == "1" then auto_summarize == "true"
+      else auto_summarize != "false"
     file.filePath.map(Files.readAllBytes) match
       case None => cask.Response("업로드된 파일 데이터를 읽지 못했습니다.", statusCode = 400)
       case Some(bytes) =>
@@ -109,15 +115,63 @@ object Main extends cask.MainRoutes:
           content = bytes,
           titleOverride = title_override,
           assetType = asset_type,
-          shelfStatus = shelf_status
+          shelfStatus = shelf_status,
+          rqIdOpt = Option(rq_id).map(_.trim).filter(_.nonEmpty)
         ) match
           case Left(err) => cask.Response(s"문서 등록 실패: $err", statusCode = 400)
           case Right(res) =>
-            val msg = java.net.URLEncoder.encode(
-              s"서재함에 등록 완료: ${res.paper.title} (엔진: ${res.document.extractionEngine}, 서지조회: ${res.citation.lookupSource})",
-              StandardCharsets.UTF_8
-            )
-            cask.Redirect(s"/papers?notice=$msg#${res.paper.paperId}")
+            if shouldSummarize then
+              app.startPaperResummary(res.paper.paperId, modeOverride = Some(ExecutionMode.ExternalManual)) match
+                case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+                case Left(_) =>
+                  val msg = java.net.URLEncoder.encode(
+                    s"서재함에 등록 완료: ${res.paper.title} (엔진: ${res.document.extractionEngine}, 서지조회: ${res.citation.lookupSource})",
+                    StandardCharsets.UTF_8
+                  )
+                  cask.Redirect(s"/papers?notice=$msg&focusPaper=${res.paper.paperId}#${res.paper.paperId}")
+            else
+              val msg = java.net.URLEncoder.encode(
+                s"서재함에 등록 완료: ${res.paper.title} (엔진: ${res.document.extractionEngine}, 서지조회: ${res.citation.lookupSource})",
+                StandardCharsets.UTF_8
+              )
+              cask.Redirect(s"/papers?notice=$msg&focusPaper=${res.paper.paperId}#${res.paper.paperId}")
+
+  @cask.post("/papers/intake-html")
+  def intakeHtmlToShelf(req: cask.Request): cask.Response[String] =
+    val form            = parseFormMulti(req.text())
+    val htmlUrl         = firstParam(form, "html_url").trim
+    val titleOverride   = firstParam(form, "title_override").trim
+    val shelfStatus     = firstParam(form, "shelf_status", "reference").trim
+    val rqIdOpt         = Option(firstParam(form, "rq_id").trim).filter(_.nonEmpty)
+    val shouldSummarize =
+      if firstParam(form, "auto_summarize_present") == "1" then firstParam(form, "auto_summarize") == "true"
+      else firstParam(form, "auto_summarize", "true") != "false"
+
+    app.intakeHtmlUrlToPaperShelf(
+      rawUrl = htmlUrl,
+      titleOverride = titleOverride,
+      shelfStatus = shelfStatus,
+      rqIdOpt = rqIdOpt
+    ) match
+      case Left(err) =>
+        val msg = java.net.URLEncoder.encode(s"HTML 링크 등록 실패: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg")
+      case Right(res) =>
+        if shouldSummarize then
+          app.startPaperResummary(res.paper.paperId, modeOverride = Some(ExecutionMode.ExternalManual)) match
+            case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+            case Left(_) =>
+              val msg = java.net.URLEncoder.encode(
+                s"HTML 논문 서재함 등록 완료: ${res.paper.title} (${res.document.pages.size}구간 추출, 서지: ${res.paper.citationLookupSource})",
+                StandardCharsets.UTF_8
+              )
+              cask.Redirect(s"/papers?notice=$msg&focusPaper=${res.paper.paperId}#${res.paper.paperId}")
+        else
+          val msg = java.net.URLEncoder.encode(
+            s"HTML 논문 서재함 등록 완료: ${res.paper.title} (${res.document.pages.size}구간 추출, 서지: ${res.paper.citationLookupSource})",
+            StandardCharsets.UTF_8
+          )
+          cask.Redirect(s"/papers?notice=$msg&focusPaper=${res.paper.paperId}#${res.paper.paperId}")
 
   @cask.post("/papers/:paperId/update-citation")
   def updatePaperCitation(paperId: String, req: cask.Request): cask.Response[String] =
@@ -134,12 +188,18 @@ object Main extends cask.MainRoutes:
     val shelfStatus   = firstParam(form, "shelf_status", "reference")
     val citationCount = firstParam(form, "citation_count").trim.toIntOption
     val checkedAt     = if citationCount.isDefined then CitationDate.currentYearMonth() else ""
+    val labelsOpt =
+      if form.contains("labels") then
+        Some(firstParam(form, "labels").split("""[,;]""").map(_.trim).filter(_.nonEmpty).toList)
+      else None
 
     app.stateStore.updatePaperCitation(
-      paperId, title, authors, year, venue, doi, sourceId, abstractUrl, fullTextUrl, shelfStatus, citationCount, checkedAt
+      paperId, title, authors, year, venue, doi, sourceId, abstractUrl, fullTextUrl, shelfStatus, citationCount, checkedAt, labelsOpt
     ) match
-      case None    => cask.Response(s"Paper '$paperId' not found", statusCode = 404)
-      case Some(_) => cask.Redirect(s"/papers?focusPaper=$paperId#$paperId")
+      case None => cask.Response(s"Paper '$paperId' not found", statusCode = 404)
+      case Some(_) =>
+        app.syncBibFile()
+        cask.Redirect(s"/papers?focusPaper=$paperId#$paperId")
 
   @cask.post("/papers/:paperId/resolve-html")
   def resolvePaperHtml(paperId: String): cask.Response[String] =
@@ -191,6 +251,42 @@ object Main extends cask.MainRoutes:
         )
       case _ =>
         cask.Response("Local PDF not found".getBytes(StandardCharsets.UTF_8), statusCode = 404)
+
+  @cask.get("/papers/export.bib")
+  def exportBib(rqId: String = "", paperId: String = ""): cask.Response[String] =
+    val rqOpt    = Option(rqId).map(_.trim).filter(_.nonEmpty)
+    val paperOpt = Option(paperId).map(_.trim).filter(_.nonEmpty)
+    val content  = app.exportBibTeX(rqIdOpt = rqOpt, paperIdOpt = paperOpt)
+    val filename = paperOpt.map(p => s"$p.bib").orElse(rqOpt.map(r => s"$r.bib")).getOrElse("research_fellow.bib")
+    cask.Response(
+      content,
+      headers = Seq(
+        "Content-Type"        -> "application/x-bibtex; charset=utf-8",
+        "Content-Disposition" -> s"""attachment; filename="$filename""""
+      )
+    )
+
+  @cask.post("/papers/send-bibdesk")
+  def sendBatchToBibDesk(req: cask.Request): cask.Response[String] =
+    val form  = parseFormMulti(req.text())
+    val rqOpt = Option(firstParam(form, "rq_id").trim).filter(_.nonEmpty)
+    app.sendToBibDesk(rqIdOpt = rqOpt) match
+      case Right(res) =>
+        val msg = java.net.URLEncoder.encode(res.message, StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg")
+      case Left(err) =>
+        val msg = java.net.URLEncoder.encode(s"BibDesk 전송 실패: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg")
+
+  @cask.post("/papers/:paperId/send-bibdesk")
+  def sendSingleToBibDesk(paperId: String): cask.Response[String] =
+    app.sendToBibDesk(paperIdOpt = Some(paperId)) match
+      case Right(res) =>
+        val msg = java.net.URLEncoder.encode(res.message, StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
+      case Left(err) =>
+        val msg = java.net.URLEncoder.encode(s"BibDesk 전송 실패: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
 
   @cask.post("/papers/:paperId/resummarize")
   def resummarizePaper(paperId: String): cask.Response[String] =
