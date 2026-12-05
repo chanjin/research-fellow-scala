@@ -77,22 +77,82 @@ object Main extends cask.MainRoutes:
       case Right(run) => cask.Redirect(s"/runs/${run.runId}")
       case Left(err)  => cask.Response(s"Failed to start literature discovery: $err", statusCode = 400)
 
+  @cask.post("/intents/:intentId/merge-external-llm")
+  def mergeExternalLlmForIntent(intentId: String, req: cask.Request): cask.Response[String] =
+    val form        = parseFormMulti(req.text())
+    val rawResponse = firstParam(form, "raw_response")
+    val sourceLabel = firstParam(form, "source_label").trim
+    app.mergeAdditionalLiteratureResponseForIntent(intentId, rawResponse, sourceLabel) match
+      case Right(run) =>
+        val labelNote = if sourceLabel.nonEmpty then s"($sourceLabel) " else ""
+        val msg = java.net.URLEncoder.encode(
+          s"추가 외부 LLM 응답 ${labelNote}파싱 완료 — 아래에서 다른 LLM 응답을 더 병합하거나 서재함에 반영하세요.",
+          StandardCharsets.UTF_8
+        )
+        cask.Redirect(s"/runs/${run.runId}?notice=$msg")
+      case Left(err) =>
+        cask.Response(s"외부 LLM 응답 추가 실패: $err", statusCode = 400)
+
   // --- Paper Shelf Routes (Paper-first PDF Intake + Citation Lookup + Card Binding) ---
 
   @cask.get("/papers")
-  def papers(notice: String = "", focusPaper: String = ""): cask.Response[String] =
-    val shelfPapers  = app.stateStore.listPreservedPapers(200)
-    val rqs          = app.stateStore.listResearchQuestions(200)
-    val cardsByPaper = app.cardStore.listActive().filter(_.paperId.nonEmpty).groupBy(_.paperId)
+  def papers(
+      notice: String = "",
+      focusPaper: String = "",
+      label: String = "",
+      labels: String = "",
+      `match`: String = "and"
+  ): cask.Response[String] =
+    val selectedLabels =
+      (labels.split(",").toList ++ List(label))
+        .map(LabelNormalizer.normalize)
+        .filter(_.nonEmpty)
+        .distinct
+    val matchMode = if `match`.equalsIgnoreCase("or") then "or" else "and"
+
+    val allShelfPapers = app.stateStore.listPreservedPapers(200)
+    val labelCounts = allShelfPapers
+      .flatMap(_.labels)
+      .groupBy(_.toLowerCase)
+      .values
+      .map(group => group.head -> group.size)
+      .toList
+      .sortBy { case (lbl, cnt) => (-cnt, lbl.toLowerCase) }
+
+    val filteredPapers =
+      if selectedLabels.isEmpty then allShelfPapers
+      else
+        allShelfPapers.filter { p =>
+          if matchMode == "or" then selectedLabels.exists(sel => p.labels.exists(_.equalsIgnoreCase(sel)))
+          else selectedLabels.forall(sel => p.labels.exists(_.equalsIgnoreCase(sel)))
+        }
+
+    val rqs                 = app.stateStore.listResearchQuestions(200)
+    val cardsByPaper        = app.cardStore.listActive().filter(_.paperId.nonEmpty).groupBy(_.paperId)
+    val readingCountByPaper = app.stateStore.countReadingQuestionsByPaper()
     htmlResponse(
       Views.papersPage(
-        shelfPapers,
-        rqs,
-        cardsByPaper,
-        Option(notice).filter(_.trim.nonEmpty),
-        Option(focusPaper).filter(_.trim.nonEmpty)
+        papers = filteredPapers,
+        totalPaperCount = allShelfPapers.size,
+        rqs = rqs,
+        cardsByPaper = cardsByPaper,
+        notice = Option(notice).filter(_.trim.nonEmpty),
+        focusPaperId = Option(focusPaper).filter(_.trim.nonEmpty),
+        labelCounts = labelCounts,
+        selectedLabels = selectedLabels,
+        matchMode = matchMode,
+        readingCountByPaper = readingCountByPaper
       )
     )
+
+  @cask.post("/papers/normalize-pdf-names")
+  def normalizeAllPdfNames(): cask.Response[String] =
+    val (renamed, total) = app.normalizeAllArchivedPdfNames()
+    val msg = java.net.URLEncoder.encode(
+      s"PDF 파일명 정리 완료: 총 ${total}개 중 ${renamed}개 파일을 '연도_제1저자_핵심제목요약.pdf'(50자 이내) 형식으로 정리했습니다.",
+      StandardCharsets.UTF_8
+    )
+    cask.Redirect(s"/papers?notice=$msg")
 
   @cask.postForm("/papers/intake-pdf")
   def intakePdfToShelf(
@@ -198,6 +258,7 @@ object Main extends cask.MainRoutes:
     ) match
       case None => cask.Response(s"Paper '$paperId' not found", statusCode = 404)
       case Some(_) =>
+        app.normalizePdfNameForPaper(paperId)
         app.syncBibFile()
         cask.Redirect(s"/papers?focusPaper=$paperId#$paperId")
 
@@ -235,18 +296,22 @@ object Main extends cask.MainRoutes:
         val msg = java.net.URLEncoder.encode(s"PDF 다운로드 실패: $err", StandardCharsets.UTF_8)
         cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
       case Right(updated) =>
-        val msg = java.net.URLEncoder.encode(s"로컬 PDF 저장 및 텍스트 추출 완료: ${updated.paperId}.pdf", StandardCharsets.UTF_8)
+        val savedFileName = Option(updated.localPdfPath).filter(_.nonEmpty).map(p => Paths.get(p).getFileName.toString).getOrElse(s"${updated.paperId}.pdf")
+        val msg = java.net.URLEncoder.encode(s"로컬 PDF 저장 및 텍스트 추출 완료: $savedFileName", StandardCharsets.UTF_8)
         cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
 
   @cask.get("/papers/:paperId/local-pdf")
   def serveLocalPdf(paperId: String): cask.Response[Array[Byte]] =
     app.stateStore.getPreservedPaper(paperId).map(_.localPdfPath).filter(_.nonEmpty).map(Paths.get(_)) match
       case Some(path) if Files.isRegularFile(path) =>
+        val fileName    = path.getFileName.toString
+        val asciiSafe   = fileName.replaceAll("""[^A-Za-z0-9._\-]""", "_")
+        val utf8Encoded = java.net.URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20")
         cask.Response(
           Files.readAllBytes(path),
           headers = Seq(
             "Content-Type"        -> "application/pdf",
-            "Content-Disposition" -> s"""inline; filename="$paperId.pdf""""
+            "Content-Disposition" -> s"""inline; filename="$asciiSafe"; filename*=UTF-8''$utf8Encoded"""
           )
         )
       case _ =>
@@ -314,12 +379,12 @@ object Main extends cask.MainRoutes:
     bytesOpt match
       case None => cask.Response("업로드된 파일 데이터를 읽지 못했습니다.", statusCode = 400)
       case Some(bytes) =>
-        app.documentExtractor.extract(file.fileName, bytes) match
-          case Left(err) => cask.Response(s"문서 추출 실패: $err", statusCode = 400)
-          case Right(doc) =>
-            app.stateStore.attachExtractedDocument(paperId, doc.documentId, doc.fileName) match
-              case None    => cask.Response(s"Preserved paper '$paperId' not found", statusCode = 404)
-              case Some(_) => cask.Redirect(s"/papers#$paperId")
+        app.attachUploadedDocumentToPaper(paperId, file.fileName, bytes) match
+          case Left(err) => cask.Response(s"문서 연결 실패: $err", statusCode = 400)
+          case Right(updated) =>
+            val pdfNote = Option(updated.localPdfPath).filter(_.nonEmpty).map(p => s" (저장: ${Paths.get(p).getFileName.toString})").getOrElse("")
+            val msg = java.net.URLEncoder.encode(s"문서 연결 및 텍스트 추출 완료$pdfNote", StandardCharsets.UTF_8)
+            cask.Redirect(s"/papers?notice=$msg&focusPaper=$paperId#$paperId")
 
   @cask.post("/papers/:paperId/curate")
   def curatePreservedPaper(paperId: String, req: cask.Request): cask.Response[String] =
@@ -329,6 +394,49 @@ object Main extends cask.MainRoutes:
     app.startCurationForPaper(paperId, maxCards = maxCards, modeOverride = mode) match
       case Right(run) => cask.Redirect(s"/runs/${run.runId}")
       case Left(err)  => cask.Response(s"Failed to start curation: $err", statusCode = 400)
+
+  // --- Phase 1: 2-Pass Paper Reading & Evidence Investigation Routes ---
+
+  @cask.get("/papers/:paperId/reading")
+  def paperReadingWorkspace(paperId: String, notice: String = ""): cask.Response[String] =
+    app.stateStore.getPreservedPaper(paperId) match
+      case None => cask.Response(s"Paper '$paperId' not found on Paper Shelf", statusCode = 404)
+      case Some(paper) =>
+        val questions = app.stateStore.listReadingQuestionsForPaper(paperId)
+        val reviews   = app.stateStore.listEvidenceReviewsForPaper(paperId)
+        val rqs       = app.stateStore.listResearchQuestions(200)
+        htmlResponse(
+          Views.paperReadingPage(
+            paper = paper,
+            questions = questions,
+            reviews = reviews,
+            rqs = rqs,
+            notice = Option(notice).filter(_.trim.nonEmpty)
+          )
+        )
+
+  @cask.post("/papers/:paperId/reading/start")
+  def startPaperReading(paperId: String, req: cask.Request): cask.Response[String] =
+    val form         = parseFormMulti(req.text())
+    val rqIdOpt      = Option(firstParam(form, "rq_id").trim).filter(_.nonEmpty)
+    val maxQuestions = firstParam(form, "max_questions", "6").toIntOption.getOrElse(6)
+    app.startPaperReadingPass1(paperId, rqIdOpt = rqIdOpt, maxQuestions = maxQuestions, modeOverride = Some(ExecutionMode.ExternalManual)) match
+      case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+      case Left(err)  => cask.Response(s"1차 정독 질문 생성 시작 실패: $err", statusCode = 400)
+
+  @cask.post("/papers/:paperId/reading/action")
+  def paperReadingBatchAction(paperId: String, req: cask.Request): cask.Response[String] =
+    val form        = parseFormMulti(req.text())
+    val actionMode  = firstParam(form, "reading_action", "investigate").trim
+    val questionIds = form.getOrElse("question_id", Nil).distinct
+    val result =
+      if actionMode == "curate" then app.startCurationFromReadingQuestions(paperId, questionIds)
+      else app.startEvidenceInvestigationPass2(paperId, questionIds, modeOverride = Some(ExecutionMode.ExternalManual))
+    result match
+      case Right(run) => cask.Redirect(s"/runs/${run.runId}")
+      case Left(err) =>
+        val msg = java.net.URLEncoder.encode(err, StandardCharsets.UTF_8)
+        cask.Redirect(s"/papers/$paperId/reading?notice=$msg")
 
   // --- Direct M1 Curation & PDF Upload Routes (Always Bound to a Paper Shelf Entry) ---
 
@@ -401,10 +509,43 @@ object Main extends cask.MainRoutes:
     htmlResponse(Views.inboxPage(app.ledger.listRuns(50)))
 
   @cask.get("/runs/:runId")
-  def runDetail(runId: String): cask.Response[String] =
+  def runDetail(runId: String, notice: String = ""): cask.Response[String] =
     app.ledger.getRun(runId) match
-      case Some(run) => htmlResponse(Views.runDetailPage(run))
-      case None      => cask.Response(s"Run '$runId' not found", statusCode = 404)
+      case Some(run) =>
+        val existingPaperIds =
+          if run.workflowId == "m1_literature_discovery" then
+            app.stateStore.listPreservedPapers(500).map(_.paperId).toSet
+          else Set.empty[String]
+        val discoveryPromptOpt =
+          if run.workflowId == "m1_literature_discovery" && run.currentStepId == "review_literature_candidates" then
+            app.renderDiscoveryPromptForRun(run)
+          else None
+        htmlResponse(
+          Views.runDetailPage(
+            run = run,
+            notice = Option(notice).filter(_.trim.nonEmpty),
+            existingPaperIds = existingPaperIds,
+            canonicalPaperIdFn = app.canonicalPaperIdForCandidate,
+            discoveryPromptOpt = discoveryPromptOpt
+          )
+        )
+      case None => cask.Response(s"Run '$runId' not found", statusCode = 404)
+
+  @cask.post("/runs/:runId/merge-literature-llm")
+  def mergeLiteratureLlm(runId: String, req: cask.Request): cask.Response[String] =
+    val form        = parseFormMulti(req.text())
+    val rawResponse = firstParam(form, "raw_response")
+    val sourceLabel = firstParam(form, "source_label").trim
+    app.mergeExternalLiteratureResponse(runId, rawResponse, sourceLabel) match
+      case Right((_, stats)) =>
+        val msg = java.net.URLEncoder.encode(
+          s"${stats.sourceLabel} 응답 병합 완료: 신규 ${stats.addedCount}편 추가, 중복 ${stats.mergedDuplicateCount}편 통합 (총 ${stats.totalCandidateCount}편 후보)",
+          StandardCharsets.UTF_8
+        )
+        cask.Redirect(s"/runs/$runId?notice=$msg")
+      case Left(err) =>
+        val msg = java.net.URLEncoder.encode(s"병합 오류: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/runs/$runId?notice=$msg")
 
   @cask.post("/runs/:runId/external-llm")
   def submitExternalLlm(runId: String, req: cask.Request): cask.Response[String] =
@@ -431,7 +572,8 @@ object Main extends cask.MainRoutes:
                 candidateId = c.candidateId,
                 action = firstParam(form, s"action_${c.candidateId}", "reject"),
                 editedTitle = form.get(s"title_${c.candidateId}").flatMap(_.headOption),
-                editedClaim = form.get(s"claim_${c.candidateId}").flatMap(_.headOption)
+                editedClaim = form.get(s"claim_${c.candidateId}").flatMap(_.headOption),
+                targetCardId = firstParam(form, s"target_${c.candidateId}", c.targetCardId).trim
               )
             }
             Map("card_decisions" -> writeJs(decisions))
@@ -498,10 +640,116 @@ object Main extends cask.MainRoutes:
         val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
         cask.Redirect(s"/knowledge?notice=$enc")
 
+  @cask.get("/knowledge/consolidate")
+  def knowledgeConsolidation(notice: String = ""): cask.Response[String] =
+    val report       = app.analyzeKnowledgeConsolidation()
+    val ollamaStatus = app.llmClient.checkHealth()
+    htmlResponse(
+      Views.knowledgeConsolidationPage(
+        report = report,
+        notice = Option(notice).filter(_.trim.nonEmpty),
+        ollamaStatus = ollamaStatus,
+        localModelName = app.policy.ollama.model
+      )
+    )
+
+  @cask.post("/knowledge/consolidate/analyze-semantic")
+  def consolidateRunLocalSemantic(req: cask.Request): cask.Response[String] =
+    val form         = parseFormMulti(req.text())
+    val forceRefresh = firstParam(form, "force", "false").equalsIgnoreCase("true")
+    app.runLocalSemanticConsolidation(forceRefresh = forceRefresh) match
+      case Left(err) =>
+        val enc = java.net.URLEncoder.encode(s"로컬 LLM 의미 분석 실패: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+
+  @cask.post("/knowledge/consolidate/analyze-group")
+  def consolidateAnalyzeSingleGroup(req: cask.Request): cask.Response[String] =
+    val form    = parseFormMulti(req.text())
+    val cardIds = form.getOrElse("group_card_id", Nil).distinct
+    app.analyzeSpecificConsolidationGroup(cardIds) match
+      case Left(err) =>
+        val enc = java.net.URLEncoder.encode(s"그룹 분석 실패: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+
+  @cask.post("/knowledge/consolidate/merge")
+  def consolidateMergeCards(req: cask.Request): cask.Response[String] =
+    val form          = parseFormMulti(req.text())
+    val primaryCardId = firstParam(form, "primary_card_id").trim
+    val memberIds     = form.getOrElse("member_card_id", Nil).distinct
+    val synthTitle    = firstParam(form, "synthesized_title").trim
+    val synthClaim    = firstParam(form, "synthesized_claim").trim
+    val synthConds    = firstParam(form, "synthesized_conditions").trim
+    val synthLimits   = firstParam(form, "synthesized_limits").trim
+    val resNote       = firstParam(form, "researcher_note").trim
+    val memberRelations = memberIds.map { cid =>
+      cid -> (firstParam(form, s"role_$cid").trim, firstParam(form, s"detail_$cid").trim)
+    }.toMap
+
+    app.mergeSimilarCardsIntoPrimary(
+      primaryCardId = primaryCardId,
+      mergedCardIds = memberIds,
+      synthesizedTitle = synthTitle,
+      synthesizedClaim = synthClaim,
+      synthesizedConditions = synthConds,
+      synthesizedLimits = synthLimits,
+      researcherNote = resNote,
+      memberRelations = memberRelations
+    ) match
+      case Left(err) =>
+        val enc = java.net.URLEncoder.encode(s"통합 오류: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+
+  @cask.post("/knowledge/consolidate/conflict")
+  def consolidateMarkConflict(req: cask.Request): cask.Response[String] =
+    val form    = parseFormMulti(req.text())
+    val cardIdA = firstParam(form, "card_id_a").trim
+    val cardIdB = firstParam(form, "card_id_b").trim
+    val note    = firstParam(form, "note").trim
+    app.markConflictBetweenCards(cardIdA, cardIdB, note) match
+      case Left(err) =>
+        val enc = java.net.URLEncoder.encode(s"충돌 표시 오류: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+
+  @cask.post("/knowledge/consolidate/dismiss")
+  def consolidateDismissPair(req: cask.Request): cask.Response[String] =
+    val form    = parseFormMulti(req.text())
+    val cardIdA = firstParam(form, "card_id_a").trim
+    val cardIdB = firstParam(form, "card_id_b").trim
+    val reason  = firstParam(form, "reason", "researcher_dismissed").trim
+    app.dismissConsolidationPair(cardIdA, cardIdB, reason) match
+      case Left(err) =>
+        val enc = java.net.URLEncoder.encode(s"제외 오류: $err", StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge/consolidate?notice=$enc")
+
   @cask.get("/ledger")
   def ledgerPage(): cask.Response[String] =
     val phenomena = app.ledger.listPhenomena(150)
     htmlResponse(Views.ledgerPage(phenomena))
+
+  @cask.post("/cards/:cardId/note")
+  def saveCardNote(cardId: String, req: cask.Request): cask.Response[String] =
+    val form = parseFormMulti(req.text())
+    val note = firstParam(form, "researcher_note")
+    app.saveCardResearcherNote(cardId, note) match
+      case Left(err) => cask.Response(err, statusCode = 404)
+      case Right(msg) =>
+        val enc = java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8)
+        cask.Redirect(s"/knowledge?notice=$enc")
 
   @cask.post("/cards/:cardId/delete")
   def deleteCard(cardId: String): cask.Response[String] =

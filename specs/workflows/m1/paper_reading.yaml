@@ -1,0 +1,61 @@
+dsl: ajd-workflow/v0.2
+id: m1_paper_reading_summary
+revision: 1
+agent: m1
+realizes: [paper_reading]
+purpose: >
+  서재함(paper_shelf) 논문의 추출 원문을 1차 정독해 원문 근거(p.N/섹션)가 연결된 핵심 읽기 질문
+  (최대 8개), 잠정 답변, 불확실성, 연구 맥락 관련성을 구조화된 JSON으로 생성해 보존한다.
+
+trigger:
+  phenomenon: researcher_reading_request
+  from: researcher
+
+inputs:
+  - paper_id
+  - paper_title
+  - research_context
+  - source_text
+  - max_questions
+
+memory:
+  reads:
+    - paper_shelf
+  writes:
+    - reading_questions
+
+steps:
+  - id: extract_reading_questions
+    kind: action
+    capability: extract_reading_questions
+    uses:
+      required: [paper_title, research_context, source_text, max_questions]
+    produces: [reading_questions_payload, raw_llm_output, llm_source]
+    purpose: >
+      선언적 LLM Task(m1_paper_reading_questions.j2)로 원문 근거 기반 1차 정독 질문과 잠정 답변을 JSON으로 추출한다.
+
+  - id: commit_reading_questions
+    kind: action
+    uses:
+      required: [paper_id, reading_questions_payload]
+    produces: [saved_questions, saved_question_count, summary_status]
+    emits:
+      - phenomenon: advice_report
+        to: [researcher]
+    purpose: >
+      검증된 1차 정독 질문을 reading_questions 저장소에 보존한다(기존 질문은 덮어쓰지 않고 유지).
+
+outputs:
+  required:
+    - saved_questions
+    - saved_question_count
+    - summary_status
+
+completion:
+  criteria:
+    - reading_questions_keep_source_grounding
+    - unapproved_reading_questions_never_mutate_knowledge_cards
+
+invariants:
+  - reading_questions_are_not_approved_knowledge
+  - raw_llm_output_is_preserved

@@ -1,0 +1,22 @@
+task: ajd-llm-task/v0.1
+id: investigate_reading_evidence
+stage: evidence_investigation
+description: >
+  연구자가 선택한 1차 정독 질문들에 대해 원문을 다시 검토하여 잠정 답변을 검증·수정하고
+  추가 근거와 남은 불확실성을 JSON으로 반환한다.
+prompt: prompts/m1_evidence_investigation.j2
+inputs:
+  paper_title: paper_title
+  selected_questions_text: selected_questions_text
+  source_text: source_text
+execution:
+  policy_ref: llm_execution_policy.yaml
+  max_attempts: 3
+output:
+  format: json
+  parser: m1_evidence_investigation_json
+  validator: evidence_reviews
+  produces:
+    parsed: evidence_reviews_payload
+    raw: raw_llm_output
+    source: llm_source

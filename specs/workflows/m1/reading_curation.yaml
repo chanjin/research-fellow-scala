@@ -1,0 +1,78 @@
+dsl: ajd-workflow/v0.2
+id: m1_reading_knowledge_curation
+revision: 1
+agent: m1
+realizes: [knowledge_curation]
+purpose: >
+  연구자가 선택한 논문 정독 질문과 2차 근거 검증(evidence_reviews) 결과를 기존 승인 지식과 대조해
+  new / reinforce / conflict / hold로 평가한 뒤, 연구자 승인(Interaction)을 거쳐
+  semantic memory(knowledge_cards.jsonl)에 반영한다.
+
+trigger:
+  phenomenon: researcher_knowledge_curation_request
+  from: researcher
+
+inputs:
+  - paper_id
+  - document_title
+  - source_kind
+  - candidates
+
+memory:
+  reads:
+    - paper_shelf
+    - reading_questions
+    - evidence_reviews
+    - knowledge_cards
+  writes:
+    - knowledge_cards
+    - reading_questions
+
+steps:
+  - id: submit_curation_decision_request
+    kind: action
+    uses:
+      required: [paper_id, document_title, candidates]
+    produces: [decision_request_id, candidates]
+    emits:
+      - phenomenon: decision_request
+        to: [researcher]
+    purpose: >
+      정독 질문 기반 후보 카드를 기존 승인 지식과 비교(new/reinforce/conflict/hold)하여 연구자 승인 요청을 발행한다.
+
+  - id: review_curation_candidates
+    kind: interaction
+    actor: researcher
+    uses:
+      required: [paper_id, decision_request_id, candidates]
+    produces: [card_decisions]
+    purpose: >
+      연구자가 각 후보에 대해 신규 승인(approve), 기존 카드 보강(reinforce), 충돌 등록(conflict), 보류(hold), 거절(reject)을 결정한다.
+
+  - id: commit_approved_knowledge
+    kind: action
+    uses:
+      required: [paper_id, document_title, source_kind, decision_request_id, candidates, card_decisions]
+    produces: [approved_cards, rejected_count, reinforced_count, conflict_count, held_count, summary_status]
+    emits:
+      - phenomenon: decision
+        to: [m1, m2]
+      - phenomenon: knowledge_update
+        to: [m2, researcher]
+    purpose: >
+      연구자 결정에 따라 신규/충돌 카드를 추가하거나 기존 카드에 보강 근거를 append-only로 기록하며, hold는 메모리를 변경하지 않는다.
+
+outputs:
+  required:
+    - approved_cards
+    - summary_status
+
+completion:
+  criteria:
+    - semantic_memory_is_changed_only_after_researcher_approval
+
+invariants:
+  - evidence_remains_traceable_to_the_source_paper
+  - reinforcement_never_creates_a_duplicate_approved_card
+  - conflict_does_not_overwrite_existing_approved_knowledge
+  - hold_does_not_modify_semantic_memory

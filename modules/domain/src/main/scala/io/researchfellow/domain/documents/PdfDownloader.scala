@@ -18,7 +18,7 @@ object PdfDownloader:
     .followRedirects(HttpClient.Redirect.NORMAL)
     .build()
 
-  def downloadToFile(pdfUrl: String, targetPath: Path, timeoutSeconds: Int = 30): Either[String, Array[Byte]] =
+  def downloadBytes(pdfUrl: String, timeoutSeconds: Int = 30): Either[String, Array[Byte]] =
     val cleanUrl = pdfUrl.trim
     if !(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) then
       Left(s"유효한 PDF URL이 아닙니다: $cleanUrl")
@@ -44,9 +44,14 @@ object PdfDownloader:
           else if !isPdfMagic && !ct.contains("application/pdf") then
             Left(s"응답이 PDF 형식이 아닙니다 (Content-Type: $ct)")
           else
-            Files.createDirectories(targetPath.toAbsolutePath.getParent)
-            Files.write(targetPath, bytes)
             Right(bytes)
       catch
         case ex: Exception =>
           Left(s"PDF 다운로드 오류: ${ex.getMessage}")
+
+  def downloadToFile(pdfUrl: String, targetPath: Path, timeoutSeconds: Int = 30): Either[String, Array[Byte]] =
+    downloadBytes(pdfUrl, timeoutSeconds).map { bytes =>
+      Files.createDirectories(targetPath.toAbsolutePath.getParent)
+      Files.write(targetPath, bytes)
+      bytes
+    }

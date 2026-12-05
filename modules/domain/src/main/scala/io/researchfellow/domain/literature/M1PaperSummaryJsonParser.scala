@@ -34,7 +34,8 @@ class M1PaperSummaryJsonParser extends LlmOutputParser:
             val quickTakes       = parseStringList(m.get("quick_take")).take(3)
             val caution          = parseStringList(m.get("caution")).mkString(" / ")
             val originalAbstract = optStr(m, "original_abstract")
-            val labels           = LabelNormalizer.normalizeList(parseLabels(m.get("labels")), maxCount = 7)
+            val rawLabelsVal     = findFieldCI(m, List("labels", "paper_labels", "tags", "keywords"))
+            val labels           = LabelNormalizer.normalizeList(parseLabels(rawLabelsVal), maxCount = 7)
 
             val sections = scala.collection.mutable.ListBuffer.empty[String]
             if overview.nonEmpty then sections += s"• 개요: $overview"
@@ -90,6 +91,9 @@ class M1PaperSummaryJsonParser extends LlmOutputParser:
     case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).toList
     case Some(ujson.Str(s))  => s.replace("\r\n", "\n").split("\n").map(_.trim.stripPrefix("-").stripPrefix("•").trim).filter(_.nonEmpty).toList
     case _                   => Nil
+
+  private def findFieldCI(m: collection.Map[String, ujson.Value], keys: List[String]): Option[ujson.Value] =
+    keys.iterator.flatMap(k => m.get(k).orElse(m.collectFirst { case (mk, mv) if mk.equalsIgnoreCase(k) => mv })).nextOption()
 
   private def parseLabels(vOpt: Option[ujson.Value]): List[String] = vOpt match
     case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).flatMap(_.split("""[,;]""")).map(_.trim).filter(_.nonEmpty).toList

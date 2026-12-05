@@ -1,0 +1,39 @@
+You are M1, performing Pass 2 (Evidence Investigation) on researcher-selected reading questions for an academic paper.
+Re-read the extracted paper text carefully to verify, refine, or challenge each question's first-pass tentative answer.
+
+PAPER
+Title: {{ paper_title }}
+
+SELECTED FIRST-PASS READING QUESTIONS TO INVESTIGATE
+{{ selected_questions_text }}
+
+REQUIREMENTS
+- Review EVERY listed `question_id` above. Preserve the exact `question_id` string in your JSON output.
+- Do NOT invent quotes, metrics, or page references not found in the paper text.
+- For each question, classify `verdict` as strictly one of:
+  - `supported`: Pass 1 tentative answer is accurately supported by the paper text.
+  - `revised`: Paper text requires narrowing, qualifying, or correcting the tentative answer.
+  - `contradicted`: Paper text directly contradicts or undermines the tentative answer.
+  - `insufficient`: Paper text lacks enough detail to confirm the answer reliably.
+- Write `refined_answer` and `remaining_uncertainty` in crisp, concise Korean (개조식/단문 위주).
+- `additional_evidence`: JSON array of 1–4 exact verbatim quotes or `[p.N]`/section-grounded evidence snippets found on re-reading.
+- `remaining_uncertainty`: Explicitly state any gaps, assumptions, or unverified aspects that STILL remain even after Pass 2.
+
+Return ONLY valid JSON matching this exact schema. No commentary before or after the JSON.
+
+{
+  "reviews": [
+    {
+      "question_id": "rqst-xxxxxx",
+      "verdict": "supported",
+      "refined_answer": "원문 재확인 결과 동일 모델 내 하네스 간 토큰 격차 최대 40배가 확인되며, 통과율 차이는 대부분 통계적으로 비유의함.",
+      "additional_evidence": [
+        "[p.5] Table 2 shows Goose consumes 38.7x more tokens than OpenCode on verified subsets"
+      ],
+      "remaining_uncertainty": "프롬프트 캐싱 적용 시 실제 과금 비용 비율 변화는 원문에 명시되지 않음."
+    }
+  ]
+}
+
+EXTRACTED PAPER TEXT
+{{ source_text }}

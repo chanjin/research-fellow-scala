@@ -105,7 +105,8 @@ class M1LiteratureJsonParser extends LlmOutputParser:
               val quickTake      = parseQuickTakes(m.get("quick_take"))
               val whyRelevant    = optStr(m, "why_relevant").getOrElse("")
               val caution        = optStr(m, "caution").getOrElse("")
-              val labels         = LabelNormalizer.normalizeList(parseLabels(m.get("labels")), maxCount = 7)
+              val rawLabelsVal   = findFieldCI(m, List("labels", "paper_labels", "tags", "keywords"))
+              val labels         = LabelNormalizer.normalizeList(parseLabels(rawLabelsVal), maxCount = 7)
 
               val candId = deterministicId("lit", s"$idx|$dedupKey")
 
@@ -199,6 +200,9 @@ class M1LiteratureJsonParser extends LlmOutputParser:
         Some(if n.isWhole then n.toLong.toString else n.toString)
       case _ => None
     }
+
+  private def findFieldCI(m: collection.Map[String, ujson.Value], keys: List[String]): Option[ujson.Value] =
+    keys.iterator.flatMap(k => m.get(k).orElse(m.collectFirst { case (mk, mv) if mk.equalsIgnoreCase(k) => mv })).nextOption()
 
   private def parseLabels(vOpt: Option[ujson.Value]): List[String] = vOpt match
     case Some(ujson.Arr(xs)) => xs.flatMap(_.strOpt).flatMap(_.split("""[,;]""")).map(_.trim).filter(_.nonEmpty).toList

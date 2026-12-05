@@ -94,7 +94,7 @@ class M1DocumentCurationE2ESpec extends munit.FunSuite:
       .fold(err => fail(err), identity)
 
     assertEquals(completed.status, RunStatus.Completed)
-    assertEquals(completed.context("summary_status").str, "approved=1, rejected=1")
+    assertEquals(completed.context("summary_status").str, "approved=1, reinforced=0, conflict=0, held=0, rejected=1")
 
     val approvedCards = app.cardStore.listActive()
     assertEquals(approvedCards.size, 1)

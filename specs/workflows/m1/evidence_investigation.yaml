@@ -1,0 +1,61 @@
+dsl: ajd-workflow/v0.2
+id: m1_evidence_investigation
+revision: 1
+agent: m1
+realizes: [evidence_investigation]
+purpose: >
+  연구자가 선택한 1차 정독 질문에 대해 논문 원문을 2차 재검토(Pass 2)하여 잠정 답변을 검증·수정하고,
+  추가 근거와 여전히 남는 불확실성을 별도의 evidence_reviews 자산으로 보존한다.
+
+trigger:
+  phenomenon: researcher_evidence_investigation_request
+  from: researcher
+
+inputs:
+  - paper_id
+  - paper_title
+  - selected_questions_text
+  - source_text
+
+memory:
+  reads:
+    - paper_shelf
+    - reading_questions
+  writes:
+    - evidence_reviews
+    - reading_questions
+
+steps:
+  - id: investigate_reading_evidence
+    kind: action
+    capability: investigate_reading_evidence
+    uses:
+      required: [paper_title, selected_questions_text, source_text]
+    produces: [evidence_reviews_payload, raw_llm_output, llm_source]
+    purpose: >
+      선언적 LLM Task(m1_evidence_investigation.j2)로 선택된 질문별 원문 재검증(supported/revised/contradicted/insufficient)을 수행한다.
+
+  - id: commit_evidence_reviews
+    kind: action
+    uses:
+      required: [paper_id, evidence_reviews_payload]
+    produces: [saved_reviews, saved_review_count, summary_status]
+    emits:
+      - phenomenon: advice_report
+        to: [researcher]
+    purpose: >
+      질문별 2차 근거 검증 결과를 1차 질문과 분리된 evidence_reviews 자산으로 보존한다.
+
+outputs:
+  required:
+    - saved_reviews
+    - saved_review_count
+    - summary_status
+
+completion:
+  criteria:
+    - every_selected_question_is_reviewed_without_overwriting_first_pass
+
+invariants:
+  - first_pass_question_is_not_overwritten
+  - remaining_uncertainty_is_preserved

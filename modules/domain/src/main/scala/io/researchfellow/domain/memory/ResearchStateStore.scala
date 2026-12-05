@@ -1,6 +1,14 @@
 package io.researchfellow.domain.memory
 
-import io.researchfellow.domain.model.{CurationIntentRecord, LabelNormalizer, PaperQuestionLink, PreservedPaper, ResearchQuestionRecord}
+import io.researchfellow.domain.model.{
+  CurationIntentRecord,
+  EvidenceReviewRecord,
+  LabelNormalizer,
+  PaperQuestionLink,
+  PreservedPaper,
+  ReadingQuestionRecord,
+  ResearchQuestionRecord
+}
 import upickle.default.*
 
 import java.nio.file.{Files, Path}
@@ -47,6 +55,23 @@ class ResearchStateStore(dbPath: Path):
           |  intent_id TEXT NOT NULL,
           |  payload_json TEXT NOT NULL,
           |  preserved_at TEXT NOT NULL
+          |);""".stripMargin
+      )
+      stmt.execute(
+        """CREATE TABLE IF NOT EXISTS reading_questions (
+          |  question_id TEXT PRIMARY KEY,
+          |  paper_id TEXT NOT NULL,
+          |  payload_json TEXT NOT NULL,
+          |  created_at TEXT NOT NULL
+          |);""".stripMargin
+      )
+      stmt.execute(
+        """CREATE TABLE IF NOT EXISTS evidence_reviews (
+          |  review_id TEXT PRIMARY KEY,
+          |  question_id TEXT NOT NULL,
+          |  paper_id TEXT NOT NULL,
+          |  payload_json TEXT NOT NULL,
+          |  created_at TEXT NOT NULL
           |);""".stripMargin
       )
     finally stmt.close()
@@ -231,6 +256,95 @@ class ResearchStateStore(dbPath: Path):
       val rs  = ps.executeQuery()
       val buf = scala.collection.mutable.ListBuffer.empty[PreservedPaper]
       while rs.next() do buf += read[PreservedPaper](rs.getString(1))
+      buf.toList
+    finally ps.close()
+  }
+
+  // --- 2-Pass Paper Reading Questions & Evidence Reviews ---
+
+  def saveReadingQuestions(questions: List[ReadingQuestionRecord]): Unit = withConn { conn =>
+    val ps = conn.prepareStatement(
+      "INSERT OR REPLACE INTO reading_questions (question_id, paper_id, payload_json, created_at) VALUES (?, ?, ?, ?)"
+    )
+    try
+      for q <- questions do
+        ps.setString(1, q.questionId)
+        ps.setString(2, q.paperId)
+        ps.setString(3, write(q))
+        ps.setString(4, q.createdAt)
+        ps.addBatch()
+      ps.executeBatch()
+    finally ps.close()
+  }
+
+  def listReadingQuestionsForPaper(paperId: String): List[ReadingQuestionRecord] = withConn { conn =>
+    val ps = conn.prepareStatement(
+      "SELECT payload_json FROM reading_questions WHERE paper_id = ? ORDER BY created_at ASC, rowid ASC"
+    )
+    try
+      ps.setString(1, paperId)
+      val rs  = ps.executeQuery()
+      val buf = scala.collection.mutable.ListBuffer.empty[ReadingQuestionRecord]
+      while rs.next() do buf += read[ReadingQuestionRecord](rs.getString(1))
+      buf.toList
+    finally ps.close()
+  }
+
+  def countReadingQuestionsByPaper(): Map[String, Int] = withConn { conn =>
+    val ps = conn.prepareStatement("SELECT paper_id, COUNT(*) FROM reading_questions GROUP BY paper_id")
+    try
+      val rs  = ps.executeQuery()
+      val buf = scala.collection.mutable.Map.empty[String, Int]
+      while rs.next() do buf.put(rs.getString(1), rs.getInt(2))
+      buf.toMap
+    finally ps.close()
+  }
+
+  def markReadingQuestionsStatus(questionIds: List[String], newStatus: String): Unit =
+    if questionIds.nonEmpty then
+      withConn { conn =>
+        val selectPs = conn.prepareStatement("SELECT payload_json FROM reading_questions WHERE question_id = ?")
+        val updatePs = conn.prepareStatement("UPDATE reading_questions SET payload_json = ? WHERE question_id = ?")
+        try
+          for qid <- questionIds.distinct do
+            selectPs.setString(1, qid)
+            val rs = selectPs.executeQuery()
+            if rs.next() then
+              val updated = read[ReadingQuestionRecord](rs.getString(1)).copy(status = newStatus)
+              updatePs.setString(1, write(updated))
+              updatePs.setString(2, qid)
+              updatePs.executeUpdate()
+            rs.close()
+        finally
+          selectPs.close()
+          updatePs.close()
+      }
+
+  def saveEvidenceReviews(reviews: List[EvidenceReviewRecord]): Unit = withConn { conn =>
+    val ps = conn.prepareStatement(
+      "INSERT OR REPLACE INTO evidence_reviews (review_id, question_id, paper_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)"
+    )
+    try
+      for r <- reviews do
+        ps.setString(1, r.reviewId)
+        ps.setString(2, r.questionId)
+        ps.setString(3, r.paperId)
+        ps.setString(4, write(r))
+        ps.setString(5, r.createdAt)
+        ps.addBatch()
+      ps.executeBatch()
+    finally ps.close()
+  }
+
+  def listEvidenceReviewsForPaper(paperId: String): List[EvidenceReviewRecord] = withConn { conn =>
+    val ps = conn.prepareStatement(
+      "SELECT payload_json FROM evidence_reviews WHERE paper_id = ? ORDER BY created_at DESC, rowid DESC"
+    )
+    try
+      ps.setString(1, paperId)
+      val rs  = ps.executeQuery()
+      val buf = scala.collection.mutable.ListBuffer.empty[EvidenceReviewRecord]
+      while rs.next() do buf += read[EvidenceReviewRecord](rs.getString(1))
       buf.toList
     finally ps.close()
   }

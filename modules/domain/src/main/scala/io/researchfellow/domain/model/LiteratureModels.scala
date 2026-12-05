@@ -62,13 +62,16 @@ final case class LiteratureCandidate(
     caution: String,
     warnings: List[String],
     originalAbstract: String = "",
-    labels: List[String] = Nil
+    labels: List[String] = Nil,
+    foundByCount: Int = 1,
+    recommendedBy: List[String] = Nil
 ) derives ReadWriter
 
 final case class LiteratureDiscoveryResult(
     searchSummary: String,
     papers: List[LiteratureCandidate],
-    provider: String
+    provider: String,
+    mergedSources: List[String] = Nil
 ) derives ReadWriter
 
 final case class PreservedPaper(

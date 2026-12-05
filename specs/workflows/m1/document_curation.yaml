@@ -42,12 +42,12 @@ steps:
     kind: action
     uses:
       required: [paper_id, document_title, candidates]
-    produces: [decision_request_id]
+    produces: [decision_request_id, candidates]
     emits:
       - phenomenon: decision_request
         to: [researcher]
     purpose: >
-      검증된 후보 카드 목록을 논문 식별자(paper_id)와 함께 연구자 승인 요청(decision_request) 현상으로 원장에 기록한다.
+      검증된 후보 카드 목록을 기존 승인 지식과 대조(new/reinforce/conflict/hold)한 뒤 논문 식별자(paper_id)와 함께 연구자 승인 요청(decision_request) 현상으로 원장에 기록한다.
 
   - id: review_curation_candidates
     kind: interaction
@@ -56,13 +56,13 @@ steps:
       required: [paper_id, decision_request_id, candidates]
     produces: [card_decisions]
     purpose: >
-      연구자가 각 후보 카드에 대해 승인(approve) 또는 거절(reject) 결정을 내린다.
+      연구자가 각 후보 카드에 대해 신규 승인(approve), 기존 카드 보강(reinforce), 충돌 등록(conflict), 보류(hold), 거절(reject) 결정을 내린다.
 
   - id: commit_approved_knowledge
     kind: action
     uses:
       required: [paper_id, document_title, source_kind, candidates, card_decisions, decision_request_id]
-    produces: [approved_cards, rejected_count, summary_status]
+    produces: [approved_cards, rejected_count, reinforced_count, conflict_count, held_count, summary_status]
     emits:
       - phenomenon: decision
         to: [m1, researcher]

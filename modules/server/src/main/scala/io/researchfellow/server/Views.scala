@@ -1,6 +1,6 @@
 package io.researchfellow.server
 
-import io.researchfellow.domain.curation.ResearchFellowApp
+import io.researchfellow.domain.curation.{ConsolidationReport, ResearchFellowApp}
 import io.researchfellow.domain.documents.{ArxivHtmlResolver, ExtractedDocument}
 import io.researchfellow.domain.literature.{CitationDate, CitationIdentifiers}
 import io.researchfellow.domain.model.*
@@ -248,16 +248,27 @@ object Views:
                       div(cls := "links-row")(
                         a(href := "/papers", cls := "btn-ghost")("서재함 논문 보기 →"),
                         linkedIntents.headOption.map { intent =>
-                          tag("details")(cls := "inline-ask")(
-                            tag("summary")(cls := "btn-ghost")("+ 추가 탐색할까요?"),
-                            form(method := "post", action := s"/intents/${intent.intentId}/discover", cls := "ask-confirm-box")(
-                              span(cls := "meta")("이미 문헌 탐색을 수행한 질문입니다. 후속 문헌을 추가로 탐색할까요?"),
-                              div(cls := "intent-controls", style := "margin-top:6px;")(
-                                select(name := "target_paper_count", cls := "select-sm")(
-                                  option(value := "12", selected := true)("추가 12편 (최대 20편)"),
-                                  option(value := "20")("추가 20편")
-                                ),
-                                button(`type` := "submit", cls := "btn-primary-sm")("네, 추가 문헌 탐색 실행")
+                          frag(
+                            tag("details")(cls := "inline-ask")(
+                              tag("summary")(cls := "btn-ghost")("+ 다른 LLM 응답 병합"),
+                              form(method := "post", action := s"/intents/${intent.intentId}/merge-external-llm", cls := "ask-confirm-box stack-sm", style := "min-width:340px;")(
+                                span(cls := "meta")("다른 외부 LLM(Gemini, ChatGPT, Claude 등)이 생성한 JSON 응답을 바로 붙여넣어 이 연구질문에 병합합니다."),
+                                input(`type` := "text", name := "source_label", placeholder := "LLM 이름 메모 (선택, 예: Gemini, ChatGPT)"),
+                                textarea(name := "raw_response", rows := 5, required := true, placeholder := """{ "search_summary": "...", "papers": [...] }""")(),
+                                button(`type` := "submit", cls := "btn-primary-sm")("JSON 검증 & 후보 병합 검토로 이동 →")
+                              )
+                            ),
+                            tag("details")(cls := "inline-ask")(
+                              tag("summary")(cls := "btn-ghost")("+ 프롬프트 다시 열기"),
+                              form(method := "post", action := s"/intents/${intent.intentId}/discover", cls := "ask-confirm-box")(
+                                span(cls := "meta")("동일한 연구질문으로 새 탐색 프롬프트를 생성할까요?"),
+                                div(cls := "intent-controls", style := "margin-top:6px;")(
+                                  select(name := "target_paper_count", cls := "select-sm")(
+                                    option(value := "12", selected := true)("추가 12편 (최대 20편)"),
+                                    option(value := "20")("추가 20편")
+                                  ),
+                                  button(`type` := "submit", cls := "btn-primary-sm")("프롬프트 열기 →")
+                                )
                               )
                             )
                           )
@@ -285,12 +296,30 @@ object Views:
 
   def papersPage(
       papers: List[PreservedPaper],
+      totalPaperCount: Int,
       rqs: List[ResearchQuestionRecord],
       cardsByPaper: Map[String, List[KnowledgeCard]],
       notice: Option[String],
-      focusPaperId: Option[String]
+      focusPaperId: Option[String],
+      labelCounts: List[(String, Int)] = Nil,
+      selectedLabels: List[String] = Nil,
+      matchMode: String = "and",
+      readingCountByPaper: Map[String, Int] = Map.empty
   ): String =
     val rqById = rqs.map(r => r.rqId -> r).toMap
+
+    def buildPapersHref(labelsList: List[String], mode: String): String =
+      val params = scala.collection.mutable.ListBuffer.empty[String]
+      val clean  = labelsList.map(_.trim.toLowerCase).filter(_.nonEmpty).distinct
+      if clean.nonEmpty then params += s"labels=${java.net.URLEncoder.encode(clean.mkString(","), java.nio.charset.StandardCharsets.UTF_8)}"
+      if mode != "and" && clean.size >= 2 then params += s"match=$mode"
+      if params.isEmpty then "/papers" else "/papers?" + params.mkString("&")
+
+    def togglePaperLabelHref(lbl: String): String =
+      val next =
+        if selectedLabels.exists(_.equalsIgnoreCase(lbl)) then selectedLabels.filterNot(_.equalsIgnoreCase(lbl))
+        else selectedLabels :+ lbl
+      buildPapersHref(next, matchMode)
 
     // Group papers by Research Question (M:N: one paper can appear in multiple RQ groups!)
     val rqGroups: List[(String, String, List[PreservedPaper])] =
@@ -343,11 +372,21 @@ object Views:
         ),
         div(cls := "paper-common-section")(
           div(cls := "section-tag")("공통 논문 정보 (질문 무관)"),
-          if p.labels.nonEmpty then
-            div(cls := "links-row", style := "margin-bottom:8px;")(
-              p.labels.map(lbl => span(cls := "tag")(s"#$lbl"))
-            )
-          else frag(),
+          div(cls := "links-row", style := "margin-bottom:8px;")(
+            span(cls := "meta", style := "font-weight:600;")("Labels:"),
+            if p.labels.nonEmpty then
+              frag(
+                p.labels.map { lbl =>
+                  val isActive = selectedLabels.exists(_.equalsIgnoreCase(lbl))
+                  a(
+                    href := togglePaperLabelHref(lbl),
+                    cls := (if isActive then "tag-link tag-link-active" else "tag-link")
+                  )(s"#$lbl")
+                }
+              )
+            else
+              span(cls := "meta")("없음 (외부 LLM 요약 생성 또는 아래 '서지 / Citation · 레이블 수정'에서 추가)")
+          ),
           div(cls := "meta-block")(
             renderQuickTakeBlock(p.quickTake),
             if p.abstractOrSummary.nonEmpty then
@@ -420,7 +459,7 @@ object Views:
         else
           div(cls := "meta", style := "margin-top:6px;")("아직 이 논문에 연결된 승인 지식 카드가 없습니다."),
         tag("details")(style := "margin-top:8px;")(
-          tag("summary")(cls := "meta", style := "cursor:pointer;")("서지 / Citation · 인용수 수정"),
+          tag("summary")(cls := "meta", style := "cursor:pointer;")("서지 / Citation · 인용수 · 레이블 수정"),
           form(method := "post", action := s"/papers/${p.paperId}/update-citation", cls := "stack-sm", style := "margin-top:8px;")(
             div(cls := "row-3")(
               div(cls := "field")(label("제목"), input(`type` := "text", name := "title", value := p.title)),
@@ -453,7 +492,10 @@ object Views:
         ),
         div(cls := "paper-footer")(
           div(cls := "links-row")(
-            if p.localPdfPath.nonEmpty then a(href := s"/papers/${p.paperId}/local-pdf", target := "_blank", cls := "btn-ghost")("로컬 PDF 열기 ↗") else frag(),
+            if p.localPdfPath.nonEmpty then
+              val pdfFileName = java.nio.file.Paths.get(p.localPdfPath).getFileName.toString
+              a(href := s"/papers/${p.paperId}/local-pdf", target := "_blank", cls := "btn-ghost", title := pdfFileName)(s"로컬 PDF ($pdfFileName) ↗")
+            else frag(),
             if p.fullTextUrl.nonEmpty then a(href := p.fullTextUrl, target := "_blank", cls := "btn-ghost")(
               if p.fullTextUrl.toLowerCase.contains("/html/") || !p.fullTextUrl.toLowerCase.endsWith(".pdf") then "HTML 원문 ↗" else "Full Text ↗"
             ) else frag(),
@@ -476,6 +518,12 @@ object Views:
                 if p.abstractOrSummary.nonEmpty then "논문 요약 다시 만들기" else "외부 LLM 논문 요약 만들기"
               )
             ),
+            {
+              val qCount = readingCountByPaper.getOrElse(p.paperId, 0)
+              a(href := s"/papers/${p.paperId}/reading", cls := "btn-ghost")(
+                if qCount > 0 then s"2-Pass 정독 · 검증 ($qCount)" else "2-Pass 정독 · 검증"
+              )
+            },
             if !ArxivHtmlResolver.isHtmlUrl(p.fullTextUrl) && CitationIdentifiers.extractArxivId(s"${p.sourceId} ${p.abstractUrl} ${p.pdfUrl}").isDefined then
               form(method := "post", action := s"/papers/${p.paperId}/resolve-html")(
                 button(`type` := "submit", cls := "btn-ghost")("arXiv HTML 찾기")
@@ -610,7 +658,7 @@ object Views:
             )
           )
         ),
-        if papers.isEmpty then
+        if totalPaperCount == 0 then
           section(cls := "card")(
             h2("2. 서재함 논문 목록 (0)"),
             p(cls := "muted")("아직 서재함에 등록된 논문이 없습니다. 위에서 PDF를 올리거나 '연구질문 · 문헌탐색' 탭에서 논문을 선택해 보세요.")
@@ -620,24 +668,74 @@ object Views:
             section(cls := "card")(
               div(cls := "card-header")(
                 div(
-                  h3(s"BibDesk 연동 (서재함 총 ${papers.size}편)"),
+                  h3(
+                    if selectedLabels.nonEmpty then s"서재함 도구 & 레이블 필터 (${papers.size} / 전체 ${totalPaperCount}편)"
+                    else s"서재함 도구 · BibDesk · PDF 파일명 정리 (총 ${totalPaperCount}편)"
+                  ),
                   p(cls := "muted", style := "margin:0;")(
                     code("data/research_fellow.bib"),
-                    " 파일이 자동 갱신됩니다. 원문 Abstract는 BibTeX ",
+                    " 자동 갱신 (Abstract → ",
                     code("abstract"),
-                    "에, 서재함 논문 요약·Quick Take는 BibDesk ",
+                    ", 요약 → ",
                     code("annote"),
-                    "(Annotate) 탭에 연결됩니다."
+                    ", 레이블 → ",
+                    code("keywords"),
+                    ") · PDF는 ",
+                    code("연도_제1저자_핵심제목요약.pdf"),
+                    "(50자 이내, 중복 저장 방지)로 보관됩니다."
                   )
                 ),
                 div(cls := "links-row")(
+                  if selectedLabels.nonEmpty then
+                    a(href := "/papers", cls := "btn-ghost")(s"레이블 필터 해제 (${selectedLabels.size}) ✕")
+                  else frag(),
+                  form(method := "post", action := "/papers/normalize-pdf-names")(
+                    button(`type` := "submit", cls := "btn-ghost")("기존 PDF 파일명 일괄 정리")
+                  ),
                   a(href := "/papers/export.bib", cls := "btn-ghost")("전체 .bib 다운로드"),
                   form(method := "post", action := "/papers/send-bibdesk")(
                     button(`type` := "submit", cls := "btn-primary-sm")("전체 BibDesk로 보내기 →")
                   )
                 )
-              )
+              ),
+              if labelCounts.nonEmpty then
+                div(cls := "label-filter-bar", style := "margin-bottom:0;")(
+                  a(
+                    href := "/papers",
+                    cls := (if selectedLabels.isEmpty then "tag-link tag-link-active" else "tag-link")
+                  )(s"전체 ($totalPaperCount)"),
+                  labelCounts.map { case (lbl, cnt) =>
+                    val isActive = selectedLabels.exists(_.equalsIgnoreCase(lbl))
+                    a(
+                      href := togglePaperLabelHref(lbl),
+                      cls := (if isActive then "tag-link tag-link-active" else "tag-link")
+                    )((if isActive then "✓ " else "") + s"#$lbl ($cnt)")
+                  },
+                  if selectedLabels.size >= 2 then
+                    div(cls := "links-row", style := "width:100%;margin-top:6px;padding-top:6px;border-top:1px solid #e2e8f0;")(
+                      span(cls := "meta")("멀티 선택 조건:"),
+                      a(
+                        href := buildPapersHref(selectedLabels, "and"),
+                        cls := (if matchMode == "and" then "pill pill-info" else "pill pill-muted"),
+                        style := "text-decoration:none;"
+                      )("AND (모두 포함)"),
+                      a(
+                        href := buildPapersHref(selectedLabels, "or"),
+                        cls := (if matchMode == "or" then "pill pill-info" else "pill pill-muted"),
+                        style := "text-decoration:none;"
+                      )("OR (하나라도 포함)")
+                    )
+                  else frag()
+                )
+              else
+                div(cls := "meta", style := "margin-top:8px;")("아직 논문 레이블이 부여된 논문이 없습니다. 논문을 요약(또는 '논문 요약 다시 만들기')하면 최대 7개의 레이블이 자동 생성되어 이곳에서 필터링할 수 있습니다.")
             ),
+            if papers.isEmpty then
+              section(cls := "card")(
+                p(cls := "muted")("선택한 레이블 조건에 해당하는 서재함 논문이 없습니다."),
+                a(href := "/papers", cls := "btn-ghost")("전체 논문 보기 →")
+              )
+            else frag(),
             rqGroups.map { case (rqId, rqTitle, groupPapers) =>
               section(cls := "card")(
                 div(cls := "card-header")(
@@ -672,6 +770,153 @@ object Views:
               )
             else frag()
           )
+      )
+    )
+
+  // --- 2b. Phase 1: 2-Pass Paper Reading & Evidence Investigation Workspace ---
+
+  def paperReadingPage(
+      paper: PreservedPaper,
+      questions: List[ReadingQuestionRecord],
+      reviews: List[EvidenceReviewRecord],
+      rqs: List[ResearchQuestionRecord],
+      notice: Option[String]
+  ): String =
+    val reviewsByQ = reviews.groupBy(_.questionId)
+
+    def verdictBadge(v: String): Frag = v match
+      case "supported"    => span(cls := "pill pill-ok")("✓ supported (원문 지지)")
+      case "revised"      => span(cls := "pill pill-info")("✎ revised (수정·한정 필요)")
+      case "contradicted" => span(cls := "pill pill-err")("✕ contradicted (반박됨)")
+      case "insufficient" => span(cls := "pill pill-warn")("? insufficient (근거 불충분)")
+      case other          => span(cls := "pill pill-muted")(other)
+
+    layout(
+      s"2-Pass 정독 · ${paper.title}",
+      "papers",
+      div(cls := "stack")(
+        notice.map(n => div(cls := "alert alert-info")(n)),
+        section(cls := "card")(
+          div(cls := "card-header")(
+            div(
+              span(cls := "pill pill-info")("M1 · 2-Pass 논문 정독 & 근거 재검증"),
+              h2(style := "margin-top:6px;")(paper.title),
+              div(cls := "meta")(
+                if paper.authors.nonEmpty then s"Authors: ${paper.authors.mkString(", ")}" else "Authors: -",
+                if paper.publicationYear.nonEmpty then s" (${paper.publicationYear})" else "",
+                if paper.extractedDocumentId.isDefined then s" · ✓ 추출 원문 연결됨 (${paper.extractedDocumentId.get})"
+                else " · ⚠ 원문 미추출 (요약/초록 기반으로 실행됨)"
+              )
+            ),
+            div(cls := "links-row")(
+              a(href := s"/papers?focusPaper=${paper.paperId}#${paper.paperId}", cls := "btn-ghost")("← 서재함으로 돌아가기"),
+              form(method := "post", action := s"/papers/${paper.paperId}/curate")(
+                button(`type` := "submit", cls := "btn-ghost")("직접 M1 지식카드 추출 →")
+              )
+            )
+          ),
+          form(method := "post", action := s"/papers/${paper.paperId}/reading/start", cls := "intent-bar", style := "margin-top:10px;")(
+            div(
+              strong("Pass 1 · 1차 정독 질문 생성"),
+              div(cls := "meta")("논문 원문을 읽고 핵심 주장·실험·한계를 점검할 정독 질문과 잠정 답변(근거 포함)을 생성합니다.")
+            ),
+            div(cls := "intent-controls")(
+              select(name := "rq_id", cls := "select-sm")(
+                option(value := "")("연결된 연구질문 자동 사용"),
+                rqs.map(rq => option(value := rq.rqId)(rq.title))
+              ),
+              select(name := "max_questions", cls := "select-sm")(
+                option(value := "6", selected := true)("최대 6개 질문"),
+                option(value := "4")("최대 4개 질문"),
+                option(value := "8")("최대 8개 질문")
+              ),
+              button(`type` := "submit", cls := "btn-primary-sm")("Pass 1 정독 질문 생성 →")
+            )
+          )
+        ),
+        section(cls := "card")(
+          div(cls := "card-header")(
+            h2(s"1차 정독 질문 & 2차 원문 재검증 이력 (${questions.size}건)"),
+            span(cls := "meta")("Pass 2 재검증 결과는 1차 잠정 답변을 덮어쓰지 않고 별도로 누적 기록됩니다.")
+          ),
+          if questions.isEmpty then
+            p(cls := "muted")("아직 생성된 정독 질문이 없습니다. 위 'Pass 1 정독 질문 생성 →' 버튼으로 시작해 보세요.")
+          else
+            form(method := "post", action := s"/papers/${paper.paperId}/reading/action", cls := "stack")(
+              div(cls := "intent-bar")(
+                span(cls := "meta")("아래에서 질문을 선택한 뒤 Pass 2 원문 재검증 또는 지식카드 승인 검토로 넘기세요."),
+                div(cls := "links-row")(
+                  button(`type` := "submit", name := "reading_action", value := "investigate", cls := "btn-ghost")(
+                    "Pass 2 · 선택 질문 원문 재검증 →"
+                  ),
+                  button(`type` := "submit", name := "reading_action", value := "curate", cls := "btn-primary-sm")(
+                    "선택 질문 → 지식카드 승인 검토 →"
+                  )
+                )
+              ),
+              div(cls := "stack-sm alt-list")(
+                questions.zipWithIndex.map { case (q, idx) =>
+                  val qReviews = reviewsByQ.getOrElse(q.questionId, Nil)
+                  val statusPill = q.status match
+                    case "curated"      => span(cls := "pill pill-ok")("✓ 지식카드 반영됨")
+                    case "investigated" => span(cls := "pill pill-info")("✓ Pass 2 검증 완료")
+                    case _              => span(cls := "pill pill-muted")("Pass 1 대기")
+                  div(cls := "kcard alt-item")(
+                    div(cls := "card-header")(
+                      label(cls := "checkbox-title")(
+                        input(`type` := "checkbox", name := "question_id", value := q.questionId, checked := (q.status != "curated")),
+                        " ",
+                        strong(s"Q${idx + 1}. ${q.question}")
+                      ),
+                      div(cls := "links-row")(statusPill, code(q.questionId))
+                    ),
+                    div(cls := "paper-common-section")(
+                      div(cls := "section-tag")("Pass 1 · 1차 정독 잠정 답변 (원본 보존)"),
+                      scalatags.Text.all.p(strong("잠정 답변: "), q.tentativeAnswer),
+                      if q.evidence.nonEmpty then
+                        div(style := "margin-top:6px;")(
+                          strong("근거 힌트:"),
+                          ul(cls := "quote-list")(q.evidence.map(e => li(e)))
+                        )
+                      else frag(),
+                      if q.uncertainty.nonEmpty then scalatags.Text.all.p(strong("불확실성 / 2차 확인 포인트: "), q.uncertainty) else frag(),
+                      if q.researchRelevance.nonEmpty then scalatags.Text.all.p(strong("연구 맥락 관련성 및 반론: "), q.researchRelevance) else frag(),
+                      if q.suggestedLabels.nonEmpty then
+                        div(cls := "links-row", style := "margin-top:6px;")(
+                          q.suggestedLabels.map(l => span(cls := "tag")(s"#$l"))
+                        )
+                      else frag()
+                    ),
+                    if qReviews.nonEmpty then
+                      div(cls := "paper-rq-section", style := "margin-top:10px;")(
+                        div(cls := "section-tag-rq")(s"Pass 2 · 원문 재검증 결과 (${qReviews.size}건)"),
+                        div(cls := "stack-sm", style := "margin-top:6px;")(
+                          qReviews.map { rev =>
+                            div(cls := "rq-link-box rq-link-box-active")(
+                              div(cls := "run-item-top")(
+                                verdictBadge(rev.verdict),
+                                span(cls := "meta")(s"${rev.reviewId} · ${rev.createdAt.take(19).replace("T", " ")}")
+                              ),
+                              scalatags.Text.all.p(strong("수정·검증된 답변: "), rev.refinedAnswer),
+                              if rev.additionalEvidence.nonEmpty then
+                                div(
+                                  strong("추가 원문 근거:"),
+                                  ul(cls := "quote-list")(rev.additionalEvidence.map(e => li(e)))
+                                )
+                              else frag(),
+                              if rev.remainingUncertainty.nonEmpty then
+                                scalatags.Text.all.p(strong("남은 불확실성: "), rev.remainingUncertainty)
+                              else frag()
+                            )
+                          }
+                        )
+                      )
+                    else frag()
+                  )
+                }
+              )
+            )
+        )
       )
     )
 
@@ -917,7 +1162,13 @@ object Views:
       )
     )
 
-  def runDetailPage(run: WorkflowRunRecord): String =
+  def runDetailPage(
+      run: WorkflowRunRecord,
+      notice: Option[String] = None,
+      existingPaperIds: Set[String] = Set.empty,
+      canonicalPaperIdFn: LiteratureCandidate => String = _ => "",
+      discoveryPromptOpt: Option[String] = None
+  ): String =
     val runTitle = run.context.get("intent_title")
       .orElse(run.context.get("paper_title"))
       .orElse(run.context.get("question_title"))
@@ -933,14 +1184,20 @@ object Views:
         val taskId       = pendingObj.get("task_id").map(_.str).getOrElse("")
         val isLitJson    = taskId == "discover_literature_candidates"
         val isPaperSum   = taskId == "summarize_paper"
-        val isJsonTask   = isLitJson || isPaperSum
+        val isReadingQ   = taskId == "extract_reading_questions"
+        val isEvidenceRv = taskId == "investigate_reading_evidence"
+        val isJsonTask   = isLitJson || isPaperSum || isReadingQ || isEvidenceRv
         val sampleResp   =
           if isLitJson then SampleLiteratureJsonResponse
           else if isPaperSum then SamplePaperSummaryJsonResponse
+          else if isReadingQ then SampleReadingQuestionsJsonResponse
+          else if isEvidenceRv then SampleEvidenceReviewJsonResponse
           else SampleCurationLlmResponse
         val placeholderText =
           if isLitJson then """외부 LLM이 출력한 JSON 응답({ "search_summary": "...", "papers": [...] })을 붙여 넣으세요"""
-          else if isPaperSum then """외부 LLM이 출력한 논문 요약 JSON({ "overview": "...", "background": "...", "methodology": "...", "key_findings": [...], "conclusions": "...", "quick_take": [...] })을 붙여 넣으세요"""
+          else if isPaperSum then """외부 LLM이 출력한 논문 요약 JSON({ "overview": "...", "background": [...], "methodology": [...], "key_findings": [...], "conclusions": [...], "quick_take": [...], "labels": [...] })을 붙여 넣으세요"""
+          else if isReadingQ then """외부 LLM이 출력한 1차 정독 질문 JSON({ "questions": [...] })을 붙여 넣으세요"""
+          else if isEvidenceRv then """외부 LLM이 출력한 2차 근거 검증 JSON({ "reviews": [...] })을 붙여 넣으세요"""
           else "외부 LLM이 출력한 Title:/Claim:/Evidence:... 전체 텍스트를 붙여 넣으세요"
 
         val paperIdOpt   = run.context.get("paper_id").flatMap(_.strOpt).filter(_.nonEmpty)
@@ -976,6 +1233,8 @@ object Views:
                 button(`type` := "submit", cls := "btn-primary")(
                   if isLitJson then "결정론 JSON 검증 & 후보 논문 검토로 이동 →"
                   else if isPaperSum then "결정론 JSON 검증 & 서재함 논문 요약 반영 →"
+                  else if isReadingQ then "결정론 JSON 검증 & 1차 정독 질문 저장 →"
+                  else if isEvidenceRv then "결정론 JSON 검증 & 2차 근거 검증 저장 →"
                   else "결정론 파싱 & 워크플로우 재개 →"
                 )
               )
@@ -992,22 +1251,70 @@ object Views:
 
       case RunStatus.AwaitingInteraction if run.currentStepId == "review_literature_candidates" =>
         val discovery = read[LiteratureDiscoveryResult](run.context("discovery_result"))
+        val sourceCount = discovery.mergedSources.size.max(1)
         div(cls := "stack")(
+          notice.map(n => div(cls := "alert alert-ok")(n)),
           div(cls := "alert alert-warn")(
-            strong(s"문헌 후보 검토 Interaction 대기 중 (${discovery.papers.size}편 발견): "),
-            discovery.searchSummary
+            strong(s"문헌 후보 검토 대기 중 (${discovery.papers.size}편 후보 · 외부 LLM 응답 ${sourceCount}건 반영): "),
+            if discovery.mergedSources.nonEmpty then
+              span(cls := "pill pill-info", style := "margin-left:6px;")(discovery.mergedSources.mkString(" + "))
+            else frag(),
+            div(cls := "summary-paragraphs", style := "margin-top:6px;")(discovery.searchSummary)
+          ),
+          section(cls := "card")(
+            tag("details")(
+              tag("summary")(style := "cursor:pointer;font-weight:700;color:#0969da;")(
+                s"+ 다른 외부 LLM 응답 추가 병합 (Gemini / ChatGPT / Claude 등 · 현재 ${sourceCount}건 반영됨)"
+              ),
+              div(cls := "stack-sm", style := "margin-top:12px;")(
+                p(cls := "muted", style := "margin:0;")(
+                  "같은 연구질문 프롬프트를 다른 외부 LLM에 실행한 JSON 응답을 붙여넣으면 DOI · arXiv ID · 제목 기준으로 중복을 자동 통합하고, 여러 LLM이 공통 추천한 논문을 상단에 강조 표시합니다."
+                ),
+                discoveryPromptOpt.map { promptTxt =>
+                  tag("details")(
+                    tag("summary")(cls := "meta", style := "cursor:pointer;font-weight:600;")("📋 다른 LLM에 붙여넣을 연구질문 프롬프트 다시 보기 / 복사"),
+                    div(style := "margin-top:8px;")(
+                      button(`type` := "button", cls := "btn-ghost", onclick := "copyPrompt()", style := "margin-bottom:6px;")("프롬프트 복사"),
+                      pre(id := "rendered-prompt", cls := "prompt-box")(promptTxt)
+                    )
+                  )
+                },
+                form(method := "post", action := s"/runs/${run.runId}/merge-literature-llm", cls := "stack-sm")(
+                  div(cls := "field")(
+                    label(`for` := "merge_source_label")("외부 LLM 이름 메모 (선택)"),
+                    input(id := "merge_source_label", name := "source_label", `type` := "text", placeholder := "예: Gemini, ChatGPT, Claude, Perplexity")
+                  ),
+                  div(cls := "field")(
+                    label(`for` := "merge_raw_response")("추가 외부 LLM JSON 응답 붙여넣기"),
+                    textarea(id := "merge_raw_response", name := "raw_response", rows := 8, required := true, placeholder := """{ "search_summary": "...", "papers": [...] }""")()
+                  ),
+                  div(cls := "actions")(
+                    button(`type` := "submit", cls := "btn-primary-sm")("결정론 JSON 검증 & 현재 후보 목록에 병합 →")
+                  )
+                )
+              )
+            )
           ),
           form(method := "post", action := s"/runs/${run.runId}/interaction", cls := "stack alt-list")(
             discovery.papers.zipWithIndex.map { case (c, idx) =>
+              val alreadyOnShelf = existingPaperIds.contains(canonicalPaperIdFn(c))
               div(cls := "card candidate-card alt-item")(
                 div(cls := "card-header")(
                   label(cls := "checkbox-title")(
-                    input(`type` := "checkbox", name := "selected_candidate_id", value := c.candidateId, checked := (c.relevanceScore >= 80)),
+                    input(`type` := "checkbox", name := "selected_candidate_id", value := c.candidateId, checked := (c.foundByCount > 1 || c.relevanceScore >= 80)),
                     " ",
                     strong(s"#${idx + 1}. ${c.title}"),
                     if c.publicationYear.nonEmpty then span(cls := "pill pill-muted")(c.publicationYear) else frag()
                   ),
                   div(cls := "links-row")(
+                    if c.foundByCount > 1 then
+                      span(cls := "pill pill-ok")(s"★ ${c.foundByCount}개 LLM 공통 추천 (${c.recommendedBy.mkString(", ")})")
+                    else if c.recommendedBy.nonEmpty then
+                      span(cls := "pill pill-muted")(s"출처: ${c.recommendedBy.mkString(", ")}")
+                    else frag(),
+                    if alreadyOnShelf then
+                      span(cls := "pill pill-warn")("서재함에 이미 있음 · 선택 시 병합")
+                    else frag(),
                     renderCitationBadge(c.citationCount, CitationDate.currentYearMonth(), ""),
                     span(cls := "pill pill-info")(s"관련도 ${c.relevanceScore}"),
                     if c.sourceId.nonEmpty then code(c.sourceId) else frag()
@@ -1017,6 +1324,11 @@ object Views:
                   if c.authors.nonEmpty then s"Authors: ${c.authors.mkString(", ")}" else "Authors: -",
                   c.citationCount.map(cnt => s" · ${if c.citationSource.nonEmpty then c.citationSource else "citations"}: $cnt").getOrElse("")
                 ),
+                if c.labels.nonEmpty then
+                  div(cls := "links-row", style := "margin-top:6px;")(
+                    c.labels.map(lbl => span(cls := "tag")(s"#$lbl"))
+                  )
+                else frag(),
                 if c.warnings.nonEmpty then
                   div(cls := "alert alert-warn", style := "margin-top:8px;")(
                     ul(cls := "warn-list")(c.warnings.map(w => li(w)))
@@ -1049,14 +1361,17 @@ object Views:
         val drId       = run.context.get("decision_request_id").map(_.str).getOrElse("")
         div(cls := "stack")(
           div(cls := "alert alert-warn")(
-            strong("연구자 승인 Interaction 대기 중 "),
+            strong("연구자 승인 대기 중 "),
             code(drId),
             " — 승인된 카드만 ",
             code("knowledge_cards.jsonl"),
-            "에 기록됩니다."
+            "에 기록됩니다. 유사 카드 묶기·충돌 정리는 승인 후 ",
+            a(href := "/knowledge/consolidate")("승인 지식 → 유사 카드·충돌 정리"),
+            "에서 한꺼번에 처리할 수 있습니다."
           ),
           form(method := "post", action := s"/runs/${run.runId}/interaction", cls := "stack alt-list")(
             candidates.zipWithIndex.map { case (c, idx) =>
+              val defaultAction = if !c.groundedInSource then "hold" else "approve"
               div(cls := "card candidate-card alt-item")(
                 div(cls := "card-header")(
                   div(strong(s"후보 #${idx + 1} · "), code(c.candidateId)),
@@ -1082,12 +1397,16 @@ object Views:
                 ),
                 div(cls := "decision-row")(
                   label(cls := "radio-pill")(
-                    input(`type` := "radio", name := s"action_${c.candidateId}", value := "approve", checked := true),
-                    " 승인 (knowledge_cards.jsonl에 반영)"
+                    input(`type` := "radio", name := s"action_${c.candidateId}", value := "approve", checked := (defaultAction == "approve")),
+                    " 승인 (knowledge_cards.jsonl 반영)"
+                  ),
+                  label(cls := "radio-pill")(
+                    input(`type` := "radio", name := s"action_${c.candidateId}", value := "hold", checked := (defaultAction == "hold")),
+                    " 보류 (반영 안 함)"
                   ),
                   label(cls := "radio-pill")(
                     input(`type` := "radio", name := s"action_${c.candidateId}", value := "reject"),
-                    " 거절 (반영 안 함)"
+                    " 거절"
                   )
                 )
               )
@@ -1115,6 +1434,36 @@ object Views:
             form(method := "post", action := s"/intents/$intentId/discover", style := "margin-top:16px;")(
               input(`type` := "hidden", name := "target_paper_count", value := "12"),
               button(`type` := "submit", cls := "btn-primary")("바로 M1 외부 LLM 문헌 탐색(JSON) 시작 →")
+            )
+          )
+        )
+
+      case RunStatus.Completed if run.workflowId == "m1_paper_reading_summary" =>
+        val paperId   = run.context.get("paper_id").map(_.str).getOrElse("")
+        val questions = run.context.get("saved_questions").map(v => read[List[ReadingQuestionRecord]](v)).getOrElse(Nil)
+        div(cls := "stack")(
+          div(cls := "alert alert-ok")(strong(s"Pass 1 · 1차 정독 질문 ${questions.size}건 저장 완료!")),
+          div(cls := "card")(
+            ul(cls := "warn-list")(
+              questions.map(q => li(strong(q.question), " — ", q.tentativeAnswer))
+            ),
+            div(cls := "actions", style := "margin-top:16px;")(
+              a(href := s"/papers/$paperId/reading", cls := "btn-primary")("2-Pass 정독 작업실로 이동 (Pass 2 재검증 / 카드 승격) →")
+            )
+          )
+        )
+
+      case RunStatus.Completed if run.workflowId == "m1_evidence_investigation" =>
+        val paperId = run.context.get("paper_id").map(_.str).getOrElse("")
+        val reviews = run.context.get("saved_reviews").map(v => read[List[EvidenceReviewRecord]](v)).getOrElse(Nil)
+        div(cls := "stack")(
+          div(cls := "alert alert-ok")(strong(s"Pass 2 · 원문 근거 재검증 ${reviews.size}건 완료! "), "(1차 질문 원본은 그대로 보존되었습니다.)"),
+          div(cls := "card")(
+            ul(cls := "warn-list")(
+              reviews.map(r => li(code(r.questionId), " ", span(cls := "pill pill-info")(r.verdict), " — ", r.refinedAnswer))
+            ),
+            div(cls := "actions", style := "margin-top:16px;")(
+              a(href := s"/papers/$paperId/reading", cls := "btn-primary")("2-Pass 정독 작업실로 돌아가기 (지식카드 승격 검토) →")
             )
           )
         )
@@ -1177,9 +1526,9 @@ object Views:
             h3(s"이번 실행으로 승인된 지식 카드 (${approved.size})"),
             if approved.isEmpty then p(cls := "muted")("승인된 카드가 없습니다.")
             else div(cls := "stack-sm")(approved.map(renderKnowledgeCard(_, showDelete = false))),
-            div(cls := "actions", style := "margin-top: 16px;")(
+            div(cls := "actions links-row", style := "margin-top: 16px;")(
               a(href := "/knowledge", cls := "btn-primary")("전체 승인 지식 카드 보기 →"),
-              " ",
+              a(href := "/knowledge/consolidate", cls := "btn-ghost")("유사 카드 묶기 · 충돌 정리 →"),
               a(href := "/ledger", cls := "btn-ghost")("원장 로그 보기 →")
             )
           )
@@ -1259,6 +1608,7 @@ object Views:
               if selectedLabels.nonEmpty then
                 a(href := buildKnowledgeHref(Nil, "and", filterPaperId), cls := "btn-ghost")(s"레이블 전체 해제 (${selectedLabels.size}) ✕")
               else frag(),
+              a(href := "/knowledge/consolidate", cls := "btn-primary-sm")("유사 카드 묶기 · 충돌 정리 →"),
               a(href := "/ledger", cls := "btn-ghost")("원장 로그 보기 →")
             )
           ),
@@ -1315,6 +1665,322 @@ object Views:
           if cards.isEmpty then p(cls := "muted")("조건에 해당하는 승인 지식 카드가 없습니다.")
           else div(cls := "stack alt-list")(cards.map(renderKnowledgeCard(_, showDelete = true, selectedLabels = selectedLabels, matchMode = matchMode, filterPaperId = filterPaperId)))
         )
+      )
+    )
+
+  // --- 5a-2. Post-Hoc Knowledge Consolidation (Batch Similar Card Clustering & Conflict Resolution) ---
+
+  def knowledgeConsolidationPage(
+      report: ConsolidationReport,
+      notice: Option[String],
+      ollamaStatus: Either[String, String] = Left("offline"),
+      localModelName: String = "gemma4:e4b"
+  ): String =
+    val ollamaPill = ollamaStatus match
+      case Right(_) => span(cls := "pill pill-ok")(s"● 로컬 LLM 준비됨 ($localModelName)")
+      case Left(_)  => span(cls := "pill pill-muted")(s"○ Ollama 미연결 ($localModelName) · 휴리스틱 표시 중")
+
+    layout(
+      "유사 카드 묶기 · 충돌 정리",
+      "knowledge",
+      div(cls := "stack")(
+        notice.map(n => div(cls := "alert alert-ok")(n)),
+        section(cls := "card")(
+          div(cls := "card-header")(
+            div(
+              h2("승인 지식 사후 정리 (유사 카드 묶기 · 충돌 해결)"),
+              p(cls := "muted", style := "margin:0;")(
+                s"전체 활성 승인 카드 ${report.totalActiveCards}장 분석 결과: ",
+                strong(s"유사 클러스터 ${report.similarClusters.size}개"),
+                " · ",
+                strong(s"충돌/조건 차이 ${report.conflictPairs.size}건"),
+                if report.distinctPairs.nonEmpty then frag(" · ", span(cls := "meta")(s"별개 주장 제외 ${report.distinctPairs.size}건")) else frag()
+              )
+            ),
+            div(cls := "links-row")(
+              ollamaPill,
+              a(href := "/knowledge", cls := "btn-ghost")("← 승인 지식 카드로 돌아가기")
+            )
+          ),
+          div(cls := "intent-bar", style := "margin-top:12px;")(
+            div(
+              strong(
+                s"로컬 LLM 의미 분석 (쌍 ${report.analyzedPairCount}/${report.totalCandidatePairs} · Bottom-Up 그룹 ${report.analyzedClusterCount}/${report.similarClusters.size} 분석 완료)"
+              ),
+              div(cls := "meta")(
+                "최대 5장 단위의 Bottom-Up 통합 후보 그룹과 충돌 후보 쌍을 로컬 LLM이 분석해 그룹 핵심 주제, 대표 카드 추천 이유, 일괄 통합 가능 여부 및 카드별 통합/분리 사유를 제시합니다."
+              )
+            ),
+            div(cls := "links-row")(
+              form(method := "post", action := "/knowledge/consolidate/analyze-semantic")(
+                input(`type` := "hidden", name := "force", value := "false"),
+                button(`type` := "submit", cls := "btn-primary-sm")(
+                  if report.unanalyzedPairCount > 0 || report.unanalyzedClusterCount > 0 then
+                    s"로컬 LLM 의미·그룹 분석 실행 (미분석 쌍 ${report.unanalyzedPairCount} · 그룹 ${report.unanalyzedClusterCount}) →"
+                  else "로컬 LLM 의미 분석 최신화 →"
+                )
+              ),
+              if report.analyzedPairCount > 0 || report.analyzedClusterCount > 0 then
+                form(method := "post", action := "/knowledge/consolidate/analyze-semantic")(
+                  input(`type` := "hidden", name := "force", value := "true"),
+                  button(`type` := "submit", cls := "btn-ghost")("전체 다시 분석")
+                )
+              else frag()
+            )
+          )
+        ),
+        section(cls := "card")(
+          h2(s"1. Bottom-Up 통합 후보 그룹 — 최대 5장 단위 (${report.similarClusters.size}개)"),
+          if report.similarClusters.isEmpty then
+            p(cls := "muted")("현재 하나로 묶을 만한 중복/유사 승인 카드 그룹이 없습니다.")
+          else
+            div(cls := "stack alt-list")(
+              report.similarClusters.zipWithIndex.map { case (cluster, idx) =>
+                val verdictPill = cluster.mergeVerdict match
+                  case "merge_all"     => span(cls := "pill pill-ok")("✓ 일괄 통합 가능 (merge_all)")
+                  case "partial_merge" => span(cls := "pill pill-warn")("◐ 일부만 통합 권장 (partial_merge)")
+                  case "keep_separate" => span(cls := "pill pill-err")("✕ 통합 비권장 · 분리 유지 (keep_separate)")
+                  case _               => span(cls := "pill pill-muted")("휴리스틱 그룹 · 로컬 LLM 분석 권장")
+                div(cls := "kcard alt-item")(
+                  div(cls := "card-header")(
+                    div(
+                      strong(s"통합 후보 그룹 #${idx + 1} (${cluster.cards.size}장 / 최대 5장)"),
+                      " ",
+                      span(cls := "pill pill-info")(f"평균 유사도 ${cluster.avgSimilarity}%.2f"),
+                      " ",
+                      verdictPill,
+                      if cluster.sharedLabels.nonEmpty then
+                        frag(" ", cluster.sharedLabels.map(l => span(cls := "tag")(s"#$l")))
+                      else frag()
+                    ),
+                    div(cls := "links-row")(
+                      form(method := "post", action := "/knowledge/consolidate/analyze-group")(
+                        cluster.cards.map(c => input(`type` := "hidden", name := "group_card_id", value := c.cardId)),
+                        button(`type` := "submit", cls := "btn-ghost")(
+                          if cluster.analyzedByLlm then "이 그룹 다시 분석" else "이 그룹만 로컬 LLM 바로 분석 →"
+                        )
+                      ),
+                      code(cluster.clusterId)
+                    )
+                  ),
+                  if cluster.clusterTheme.nonEmpty || cluster.groupSummary.nonEmpty || cluster.similarities.nonEmpty || cluster.differencesOrCautions.nonEmpty || cluster.primaryReason.nonEmpty then
+                    div(cls := "alert alert-info", style := "margin-bottom:10px;padding:12px 14px;")(
+                      if cluster.clusterTheme.nonEmpty then
+                        div(strong("그룹 핵심 주제: "), cluster.clusterTheme)
+                      else frag(),
+                      if cluster.groupSummary.nonEmpty then
+                        div(style := "margin-top:6px;")(strong("그룹 내용 요약: "), cluster.groupSummary)
+                      else frag(),
+                      if cluster.similarities.nonEmpty then
+                        div(style := "margin-top:8px;")(
+                          strong("핵심 유사점:"),
+                          ul(cls := "warn-list", style := "margin-top:4px;")(
+                            cluster.similarities.map(s => li(s))
+                          )
+                        )
+                      else frag(),
+                      if cluster.differencesOrCautions.nonEmpty then
+                        div(style := "margin-top:8px;")(
+                          strong("차이점 · 통합 시 참고:"),
+                          ul(cls := "warn-list", style := "margin-top:4px;")(
+                            cluster.differencesOrCautions.map(d => li(d))
+                          )
+                        )
+                      else frag(),
+                      if cluster.primaryReason.nonEmpty then
+                        div(style := "margin-top:6px;")(strong("★ 추천 대표 선정 이유: "), cluster.primaryReason)
+                      else frag()
+                    )
+                  else frag(),
+                  {
+                    val primaryCard = cluster.cards.find(_.cardId == cluster.recommendedPrimaryCardId).getOrElse(cluster.cards.head)
+                    val titleInputId = s"synth_title_${cluster.clusterId}_$idx"
+                    val defaultSynthTitle = cluster.titleCandidates.headOption.filter(_.nonEmpty).getOrElse(primaryCard.title)
+                    form(method := "post", action := "/knowledge/consolidate/merge", cls := "stack-sm")(
+                      // --- Umbrella Title & Researcher Memo (No Rewritten Card Body Preview) ---
+                      div(cls := "paper-common-section", style := "background:#f8fafc;border:1px solid #cbd5e1;")(
+                        div(cls := "section-tag-rq")("통합 대표 제목 (선택 변경) & 연구자 메모 — 하부 카드는 원본 그대로 내부에 임베딩 보존됩니다"),
+                        if cluster.titleCandidates.nonEmpty then
+                          div(style := "margin:6px 0 8px 0;")(
+                            div(cls := "meta", style := "margin-bottom:4px;")("아우르는 제목 후보 (최대 3개 · 클릭하면 아래 제목 칸에 채워집니다):"),
+                            div(cls := "links-row")(
+                              cluster.titleCandidates.zipWithIndex.map { case (tc, tIdx) =>
+                                button(
+                                  `type` := "button",
+                                  cls := "btn-ghost",
+                                  style := "font-size:0.86rem;background:#fff;",
+                                  onclick := s"document.getElementById('$titleInputId').value = ${ujson.write(ujson.Str(tc))};"
+                                )(s"후보 ${tIdx + 1}: $tc")
+                              }
+                            )
+                          )
+                        else frag(),
+                        div(cls := "field", style := "margin-top:6px;")(
+                          label(`for` := titleInputId)("통합 대표 카드 제목 (비우면 선택된 대표 카드 제목 유지)"),
+                          input(id := titleInputId, `type` := "text", name := "synthesized_title", value := defaultSynthTitle)
+                        ),
+                        div(cls := "field", style := "margin-top:6px;")(
+                          label("연구자 메모 (Researcher Note)"),
+                          textarea(
+                            name := "researcher_note",
+                            rows := 2,
+                            placeholder := "이 카드들을 하나로 묶는 이유, 내 연구 프레임에서의 의미, 후속 확인 메모 등을 남겨두세요..."
+                          )(primaryCard.researcherNote)
+                        )
+                      ),
+                      // --- Individual Sub-Knowledge Cards (Preserved Intact as Embedded Cards) ---
+                      p(cls := "meta", style := "margin:4px 0 0 0;")("대표 카드를 1개(라디오) 고르고, 대표 카드 안에 하부 카드로 임베딩 보존할 카드만 체크한 뒤 통합하세요."),
+                      cluster.cards.zipWithIndex.map { case (c, cIdx) =>
+                        val isRecPrimary =
+                          if cluster.recommendedPrimaryCardId.nonEmpty then c.cardId == cluster.recommendedPrimaryCardId
+                          else cIdx == 0
+                        val noteOpt      = cluster.memberNotes.get(c.cardId)
+                        val keepSeparate = noteOpt.exists(_.action == "keep_separate") || cluster.mergeVerdict == "keep_separate"
+                        val defaultMerge = !isRecPrimary && !keepSeparate
+                        val roleLabel    = noteOpt.map(_.relationRole).filter(_.nonEmpty).getOrElse(if isRecPrimary then "핵심 기준 근거" else "보강 근거")
+                        val detailText   = noteOpt.map(_.reason).getOrElse("")
+                        div(cls := (if isRecPrimary then "rq-link-box rq-link-box-active" else "rq-link-box"))(
+                          input(`type` := "hidden", name := s"role_${c.cardId}", value := roleLabel),
+                          input(`type` := "hidden", name := s"detail_${c.cardId}", value := detailText),
+                          div(cls := "run-item-top")(
+                            div(cls := "links-row")(
+                              label(cls := "radio-pill", style := "font-size:0.9rem;")(
+                                input(`type` := "radio", name := "primary_card_id", value := c.cardId, checked := isRecPrimary),
+                                " 대표 카드"
+                              ),
+                              label(cls := "radio-pill", style := "font-size:0.9rem;")(
+                                input(`type` := "checkbox", name := "member_card_id", value := c.cardId, checked := defaultMerge),
+                                " 하부 임베딩"
+                              ),
+                              if isRecPrimary && cluster.recommendedPrimaryCardId.nonEmpty then
+                                span(cls := "pill pill-ok")("★ 추천 대표")
+                              else if keepSeparate then
+                                span(cls := "pill pill-warn")("분리 유지 권장")
+                              else
+                                span(cls := "pill pill-info")(s"보완 역할: $roleLabel"),
+                              strong(c.title)
+                            ),
+                            div(cls := "links-row")(
+                              span(cls := "meta")(c.citation.shortLabel),
+                              code(c.cardId)
+                            )
+                          ),
+                          scalatags.Text.all.p(style := "margin:4px 0 0 0;font-size:0.93rem;")(c.claim),
+                          if detailText.nonEmpty then
+                            div(cls := "meta", style := "margin-top:4px;color:#0a3069;")(
+                              strong(
+                                noteOpt.map(_.action).getOrElse("merge") match
+                                  case "primary"       => s"↳ 대표 역할 ($roleLabel): "
+                                  case "keep_separate" => s"↳ 분리 유지 사유 ($roleLabel): "
+                                  case _               => s"↳ 대표 지식과의 보완 관계 ($roleLabel): "
+                              ),
+                              detailText
+                            )
+                          else frag(),
+                          if c.conditions.nonEmpty then div(cls := "meta")(s"조건: ${c.conditions}") else frag()
+                        )
+                      },
+                      div(cls := "actions links-row")(
+                        button(`type` := "submit", cls := "btn-primary-sm")("선택한 카드를 대표 카드 하부에 임베딩 통합 →")
+                      )
+                    )
+                  },
+                  if cluster.cards.size == 2 then
+                    form(method := "post", action := "/knowledge/consolidate/dismiss", style := "margin-top:8px;")(
+                      input(`type` := "hidden", name := "card_id_a", value := cluster.cards(0).cardId),
+                      input(`type` := "hidden", name := "card_id_b", value := cluster.cards(1).cardId),
+                      button(`type` := "submit", cls := "btn-ghost")("서로 다른 맥락임 · 이 쌍은 묶지 않고 목록에서 제외")
+                    )
+                  else frag()
+                )
+              }
+            )
+        ),
+        section(cls := "card")(
+          h2(s"2. 충돌 · 조건 차이 쌍 검토 (${report.conflictPairs.size}건)"),
+          if report.conflictPairs.isEmpty then
+            p(cls := "muted")("현재 검토할 충돌 또는 조건 차이 카드 쌍이 없습니다.")
+          else
+            div(cls := "stack alt-list")(
+              report.conflictPairs.zipWithIndex.map { case (pair, idx) =>
+                val relationBadge =
+                  if pair.alreadyMarkedContested then span(cls := "pill pill-err")("CONTESTED · 충돌 표시됨")
+                  else pair.relationType match
+                    case "conflict"             => span(cls := "pill pill-err")(f"로컬 LLM 판정: 직접 충돌 · 유사도 ${pair.similarity}%.2f")
+                    case "condition_difference" => span(cls := "pill pill-info")(f"로컬 LLM 판정: 조건 차이(보완) · 유사도 ${pair.similarity}%.2f")
+                    case _                      => span(cls := "pill pill-warn")(f"휴리스틱 잠재 충돌 · 유사도 ${pair.similarity}%.2f")
+                div(cls := "kcard alt-item")(
+                  div(cls := "card-header")(
+                    div(
+                      strong(s"검토 쌍 #${idx + 1}"),
+                      " ",
+                      relationBadge
+                    ),
+                    code(pair.pairId)
+                  ),
+                  div(cls := "alert alert-info", style := "margin-bottom:10px;padding:10px 12px;")(
+                    div(strong(if pair.analyzedByLlm then "의미 비교 이유 (로컬 LLM): " else "탐지 사유: "), pair.reason),
+                    if pair.comparisonConditions.nonEmpty then
+                      div(cls := "meta", style := "margin-top:4px;color:#0a3069;")(
+                        strong("적용 조건 비교: "), pair.comparisonConditions
+                      )
+                    else frag()
+                  ),
+                  div(cls := "grid-2")(
+                    div(cls := "paper-common-section")(
+                      div(cls := "run-item-top")(strong(pair.cardA.title), code(pair.cardA.cardId)),
+                      div(cls := "meta")(s"📄 ${pair.cardA.citation.shortLabel}"),
+                      scalatags.Text.all.p(pair.cardA.claim),
+                      div(cls := "meta")(s"조건: ${pair.cardA.conditions} · 한계: ${pair.cardA.limits}")
+                    ),
+                    div(cls := "paper-common-section")(
+                      div(cls := "run-item-top")(strong(pair.cardB.title), code(pair.cardB.cardId)),
+                      div(cls := "meta")(s"📄 ${pair.cardB.citation.shortLabel}"),
+                      scalatags.Text.all.p(pair.cardB.claim),
+                      div(cls := "meta")(s"조건: ${pair.cardB.conditions} · 한계: ${pair.cardB.limits}")
+                    )
+                  ),
+                  div(cls := "paper-footer")(
+                    if !pair.alreadyMarkedContested then
+                      form(method := "post", action := "/knowledge/consolidate/conflict", cls := "intent-controls")(
+                        input(`type` := "hidden", name := "card_id_a", value := pair.cardA.cardId),
+                        input(`type` := "hidden", name := "card_id_b", value := pair.cardB.cardId),
+                        input(`type` := "text", name := "note", value := pair.comparisonConditions, placeholder := "충돌/경계 조건 메모 (선택)", style := "width:280px;"),
+                        button(`type` := "submit", cls := "btn-primary-sm")("충돌(contested) 관계로 연결 (양쪽 보존)")
+                      )
+                    else
+                      span(cls := "meta")("이미 충돌 관계로 기록되어 있습니다."),
+                    form(method := "post", action := "/knowledge/consolidate/dismiss")(
+                      input(`type` := "hidden", name := "card_id_a", value := pair.cardA.cardId),
+                      input(`type` := "hidden", name := "card_id_b", value := pair.cardB.cardId),
+                      button(`type` := "submit", cls := "btn-ghost")("충돌 아님 · 검토 완료로 제외")
+                    )
+                  )
+                )
+              }
+            )
+        ),
+        if report.distinctPairs.nonEmpty then
+          section(cls := "card")(
+            tag("details")(
+              tag("summary")(style := "cursor:pointer;font-weight:600;")(
+                s"3. 로컬 LLM이 '별개 주장(distinct)'으로 분류해 제외한 쌍 (${report.distinctPairs.size}건) 펼쳐보기"
+              ),
+              div(cls := "stack-sm alt-list", style := "margin-top:10px;")(
+                report.distinctPairs.map { dp =>
+                  div(cls := "kcard alt-item")(
+                    div(cls := "run-item-top")(
+                      strong(s"${dp.cardA.title}  ↔  ${dp.cardB.title}"),
+                      span(cls := "pill pill-muted")(f"유사도 ${dp.similarity}%.2f · distinct")
+                    ),
+                    scalatags.Text.all.p(style := "margin:6px 0 0 0;")(strong("별개 판정 이유: "), dp.rationale),
+                    if dp.comparisonConditions.nonEmpty then div(cls := "meta")(s"조건 비교: ${dp.comparisonConditions}") else frag()
+                  )
+                }
+              )
+            )
+          )
+        else frag()
       )
     )
 
@@ -1437,7 +2103,23 @@ object Views:
       if params.isEmpty then "/knowledge" else "/knowledge?" + params.mkString("&")
 
     div(cls := "kcard alt-item")(
-      div(cls := "run-item-top")(strong(cls := "card-title-lg")(card.title), code(card.cardId)),
+      div(cls := "run-item-top")(
+        div(
+          if card.status == "contested" then span(cls := "pill pill-err", style := "margin-right:6px;")("CONTESTED · 충돌 후보") else frag(),
+          strong(cls := "card-title-lg")(card.title),
+          if card.reinforcements.nonEmpty then
+            span(cls := "pill pill-ok", style := "margin-left:6px;")(s"+ 임베딩 하부 카드 ${card.reinforcements.size}장")
+          else frag()
+        ),
+        code(card.cardId)
+      ),
+      if card.conflictsWithCardIds.nonEmpty then
+        div(cls := "alert alert-error", style := "margin:6px 0;padding:8px 10px;font-size:0.88rem;")(
+          strong("충돌 대상 기존 카드: "),
+          card.conflictsWithCardIds.map(id => frag(code(id), " ")),
+          " (기존 승인 카드는 덮어쓰지 않고 보존됨)"
+        )
+      else frag(),
       if boundPaperId.nonEmpty then
         div(cls := "citation-chip")(
           a(href := s"/papers#$boundPaperId")(
@@ -1461,6 +2143,92 @@ object Views:
         ),
         p(strong("적용 조건 (Conditions): "), card.conditions),
         p(strong("주장 적용 한계 (Claim Limits): "), card.limits),
+        if card.researcherNote.nonEmpty then
+          div(cls := "alert alert-info", style := "margin:8px 0;padding:8px 12px;")(
+            strong("✎ 연구자 메모: "),
+            div(cls := "summary-paragraphs", style := "margin-top:4px;")(card.researcherNote)
+          )
+        else frag(),
+        if card.reinforcements.nonEmpty then
+          tag("details")(style := "margin-top:8px;")(
+            tag("summary")(cls := "meta", style := "cursor:pointer;font-weight:600;color:#116329;")(
+              s"✓ 임베딩된 하부 지식카드 ${card.reinforcements.size}장 펼쳐보기 (원본 카드 보존)"
+            ),
+            div(cls := "stack-sm", style := "margin-top:8px;padding-left:10px;border-left:3px solid #86efac;")(
+              card.reinforcements.map { r =>
+                r.embeddedCard match
+                  case Some(sub) =>
+                    div(cls := "kcard", style := "background:#f8fafc;border-color:#bbf7d0;")(
+                      div(cls := "run-item-top")(
+                        div(cls := "links-row")(
+                          if r.relationRole.nonEmpty then span(cls := "pill pill-info")(r.relationRole) else frag(),
+                          strong(sub.title)
+                        ),
+                        code(sub.cardId)
+                      ),
+                      if r.complementaryDetail.nonEmpty then
+                        div(cls := "meta", style := "margin:4px 0 6px 0;color:#0a3069;")(
+                          strong("대표 지식과의 보완 관계: "), r.complementaryDetail
+                        )
+                      else frag(),
+                      if sub.paperId.nonEmpty then
+                        div(cls := "citation-chip", style := "margin:4px 0 6px 0;")(
+                          a(href := s"/papers#${sub.paperId}")(s"📄 ${sub.citation.shortLabel}"),
+                          code(sub.paperId)
+                        )
+                      else frag(),
+                      scalatags.Text.all.p(style := "margin:4px 0;font-weight:500;")(sub.claim),
+                      renderVerbatimQuotesBox(sub.sourceExcerpt, sub.evidence),
+                      if sub.labels.nonEmpty then
+                        div(cls := "links-row", style := "margin:4px 0;")(
+                          sub.labels.map(lbl => span(cls := "tag")(lbl))
+                        )
+                      else frag(),
+                      if sub.conditions.nonEmpty || sub.limits.nonEmpty then
+                        div(cls := "meta")(
+                          if sub.conditions.nonEmpty then s"조건: ${sub.conditions}" else "",
+                          if sub.conditions.nonEmpty && sub.limits.nonEmpty then " · " else "",
+                          if sub.limits.nonEmpty then s"한계: ${sub.limits}" else ""
+                        )
+                      else frag(),
+                      if sub.researcherNote.nonEmpty then
+                        div(cls := "meta", style := "margin-top:4px;color:#0a3069;")(strong("✎ 하부 카드 메모: "), sub.researcherNote)
+                      else frag()
+                    )
+                  case None =>
+                    div(cls := "bound-cards-box", style := "margin-top:0;")(
+                      div(cls := "run-item-top")(
+                        div(cls := "links-row")(
+                          if r.relationRole.nonEmpty then span(cls := "pill pill-info")(r.relationRole) else frag(),
+                          strong(s"📄 ${r.citation.shortLabel}")
+                        ),
+                        span(cls := "meta")(r.approvedAt.take(10))
+                      ),
+                      if r.complementaryDetail.nonEmpty then
+                        div(cls := "meta", style := "margin:4px 0;color:#0a3069;")(
+                          strong("대표 지식과의 보완 관계: "), r.complementaryDetail
+                        )
+                      else frag(),
+                      scalatags.Text.all.p(style := "margin:4px 0;")(r.claimNote),
+                      if r.evidence.nonEmpty then
+                        ul(cls := "quote-list")(r.evidence.map(e => li(e)))
+                      else frag()
+                    )
+              }
+            )
+          )
+        else frag(),
+        if showDelete then
+          tag("details")(style := "margin-top:8px;")(
+            tag("summary")(cls := "meta", style := "cursor:pointer;")(
+              if card.researcherNote.nonEmpty then "✎ 연구자 메모 수정" else "+ 연구자 메모 남기기"
+            ),
+            form(method := "post", action := s"/cards/${card.cardId}/note", cls := "stack-sm", style := "margin-top:6px;")(
+              textarea(name := "researcher_note", rows := 2, placeholder := "이 지식카드에 대한 개인 통찰·맥락·연결 메모를 입력하세요...")(card.researcherNote),
+              div(button(`type` := "submit", cls := "btn-ghost")("연구자 메모 저장"))
+            )
+          )
+        else frag(),
         p(cls := "meta")(s"Source: ${card.sourceTitle} (${card.sourceKind}) · approved ${card.approvedAt.take(19).replace("T", " ")}")
       ),
       if showDelete then
@@ -1556,6 +2324,40 @@ object Views:
       |    "token efficiency",
       |    "failure analysis",
       |    "benchmark"
+      |  ]
+      |}""".stripMargin
+
+  private val SampleReadingQuestionsJsonResponse =
+    """{
+      |  "questions": [
+      |    {
+      |      "question": "하네스 선택이 동일 코딩 모델의 토큰 비용과 통과율에 각각 어느 정도 영향을 주는가?",
+      |      "tentative_answer": "통과율 차이는 0~8%p로 작지만 해결 과제당 토큰 비용은 하네스 선택에 따라 최대 40배 격차가 발생함.",
+      |      "evidence": [
+      |        "[p.1] harness choice causes up to 40x token variance across controlled runs",
+      |        "[p.4] pass rate differences remain within 0-8 percentage points"
+      |      ],
+      |      "uncertainty": "프롬프트 캐싱 및 장기 멀티파일 리팩토링 과제에서도 동일 비율이 유지되는지 2차 확인 필요.",
+      |      "research_relevance": "에이전트 평가 프레임워크 설계에 직접 근거 제공; 일반 비코딩 에이전트 적용에는 범위 제약 존재.",
+      |      "suggested_labels": ["agent harness", "token efficiency", "evaluation"],
+      |      "suggested_conditions": "Terminal-Bench Pro 50개 태스크, 오픈소스 하네스 3종 비교",
+      |      "suggested_limits": "상용 폐쇄형 하네스 및 50개 외 대형 저장소 과제 미검증"
+      |    }
+      |  ]
+      |}""".stripMargin
+
+  private val SampleEvidenceReviewJsonResponse =
+    """{
+      |  "reviews": [
+      |    {
+      |      "question_id": "rqst-sample",
+      |      "verdict": "supported",
+      |      "refined_answer": "원문 재검토 결과 동일 모델 내 하네스별 토큰 소비 격차 최대 40배가 Table 2에서 직접 확인됨.",
+      |      "additional_evidence": [
+      |        "[p.5] Table 2 compares per-resolved-task token cost across Goose, OpenHands-SDK, and OpenCode"
+      |      ],
+      |      "remaining_uncertainty": "토큰 단가 및 프롬프트 캐시 히트율에 따른 실제 USD 비용 환산은 원문에 제시되지 않음."
+      |    }
       |  ]
       |}""".stripMargin
 

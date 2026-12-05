@@ -24,6 +24,70 @@ final case class PaperCitation(
     else if title.nonEmpty then title.take(50)
     else paperId
 
+final case class SimilarCardMatch(
+    cardId: String,
+    title: String,
+    claim: String,
+    score: Double,
+    citationLabel: String = "",
+    method: String = "lexical"
+) derives ReadWriter
+
+final case class EmbeddedSubCard(
+    cardId: String,
+    title: String,
+    claim: String,
+    evidence: List[String],
+    labels: List[String],
+    conditions: String,
+    limits: String,
+    sourceTitle: String,
+    sourceKind: String,
+    workflowRunId: String,
+    decisionRequestId: String,
+    approvedAt: String,
+    paperId: String = "",
+    citation: PaperCitation = PaperCitation(),
+    sourceExcerpt: String = "",
+    researcherNote: String = ""
+) derives ReadWriter
+
+object EmbeddedSubCard:
+  def fromKnowledgeCard(c: KnowledgeCard): EmbeddedSubCard =
+    EmbeddedSubCard(
+      cardId = c.cardId,
+      title = c.title,
+      claim = c.claim,
+      evidence = c.evidence,
+      labels = c.labels,
+      conditions = c.conditions,
+      limits = c.limits,
+      sourceTitle = c.sourceTitle,
+      sourceKind = c.sourceKind,
+      workflowRunId = c.workflowRunId,
+      decisionRequestId = c.decisionRequestId,
+      approvedAt = c.approvedAt,
+      paperId = c.paperId,
+      citation = c.citation,
+      sourceExcerpt = c.sourceExcerpt,
+      researcherNote = c.researcherNote
+    )
+
+final case class CardReinforcement(
+    reinforcementId: String,
+    paperId: String,
+    citation: PaperCitation,
+    claimNote: String,
+    evidence: List[String],
+    sourceExcerpt: String = "",
+    conditions: String = "",
+    limits: String = "",
+    approvedAt: String,
+    relationRole: String = "",
+    complementaryDetail: String = "",
+    embeddedCard: Option[EmbeddedSubCard] = None
+) derives ReadWriter
+
 final case class CandidateCard(
     candidateId: String,
     title: String,
@@ -34,15 +98,21 @@ final case class CandidateCard(
     limits: String,
     groundedInSource: Boolean,
     warnings: List[String],
-    sourceExcerpt: String = ""
+    sourceExcerpt: String = "",
+    suggestedAction: String = "new", // "new" | "reinforce" | "conflict" | "hold"
+    targetCardId: String = "",
+    assessmentReason: String = "",
+    similarCards: List[SimilarCardMatch] = Nil,
+    sourceQuestionId: String = ""
 ) derives ReadWriter
 
 final case class CardDecision(
     candidateId: String,
-    action: String, // "approve" | "reject"
+    action: String, // "approve" | "reinforce" | "conflict" | "hold" | "reject"
     editedTitle: Option[String] = None,
     editedClaim: Option[String] = None,
-    note: String = ""
+    note: String = "",
+    targetCardId: String = ""
 ) derives ReadWriter
 
 final case class KnowledgeCard(
@@ -60,7 +130,38 @@ final case class KnowledgeCard(
     approvedAt: String,
     paperId: String = "",
     citation: PaperCitation = PaperCitation(),
-    sourceExcerpt: String = ""
+    sourceExcerpt: String = "",
+    status: String = "approved", // "approved" | "contested"
+    conflictsWithCardIds: List[String] = Nil,
+    reinforcements: List[CardReinforcement] = Nil,
+    researcherNote: String = ""
+) derives ReadWriter
+
+final case class ReadingQuestionRecord(
+    questionId: String,
+    paperId: String,
+    rqId: String = "",
+    question: String,
+    tentativeAnswer: String,
+    evidence: List[String],
+    uncertainty: String,
+    researchRelevance: String,
+    suggestedLabels: List[String] = Nil,
+    suggestedConditions: String = "",
+    suggestedLimits: String = "",
+    status: String = "open", // "open" | "investigated" | "curated"
+    createdAt: String
+) derives ReadWriter
+
+final case class EvidenceReviewRecord(
+    reviewId: String,
+    questionId: String,
+    paperId: String,
+    verdict: String, // "supported" | "revised" | "contradicted" | "insufficient"
+    refinedAnswer: String,
+    additionalEvidence: List[String],
+    remainingUncertainty: String,
+    createdAt: String
 ) derives ReadWriter
 
 final case class CardTombstone(

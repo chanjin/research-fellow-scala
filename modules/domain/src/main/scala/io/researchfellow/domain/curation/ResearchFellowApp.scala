@@ -1,12 +1,12 @@
 package io.researchfellow.domain.curation
 
-import io.researchfellow.domain.documents.{ArxivHtmlResolver, CachedCompositeDocumentExtractor, DisabledArxivHtmlResolver, DocumentTextNormalizer, ExtractedDocument, LiveArxivHtmlResolver, PdfDownloader}
+import io.researchfellow.domain.documents.{ArxivHtmlResolver, CachedCompositeDocumentExtractor, DisabledArxivHtmlResolver, DocumentTextNormalizer, ExtractedDocument, LiveArxivHtmlResolver, PdfDownloader, PdfFileNamer}
 import io.researchfellow.domain.literature.*
 import io.researchfellow.domain.memory.{KnowledgeCardStore, ResearchStateStore}
 import io.researchfellow.domain.model.*
 import io.researchfellow.domain.retrieval.{EmbeddingClient, LexicalCardRetriever, OllamaEmbeddingClient, SemanticCardRetriever}
 import io.researchfellow.engine.dsl.{ExecutionMode, LlmExecutionPolicy, LlmExecutionPolicyLoader, LlmTaskLoader, WorkflowLoader}
-import io.researchfellow.engine.ledger.{LedgerStore, WorkflowRunRecord}
+import io.researchfellow.engine.ledger.{LedgerStore, RunStatus, WorkflowRunRecord}
 import io.researchfellow.engine.llm.{LlmClient, LlmTaskExecutor, OllamaLlmClient}
 import io.researchfellow.engine.prompt.PromptRenderer
 import io.researchfellow.engine.runtime.{CapabilityHandler, CapabilityResult, StepExecutionContext, WorkflowEngine}
@@ -36,7 +36,9 @@ final case class ResearchFellowApp(
     policy: LlmExecutionPolicy,
     llmClient: LlmClient,
     literatureProviders: Map[String, LiteratureSearchProvider],
-    autoDownloadPdfs: Boolean = true
+    autoDownloadPdfs: Boolean = true,
+    promptRenderer: PromptRenderer,
+    consolidationCache: SemanticConsolidationCache
 ):
   /**
    * Paper-first intake:
@@ -69,16 +71,6 @@ final case class ResearchFellowApp(
       val existing = stateStore.getPreservedPaper(paperId)
       val now      = LedgerStore.nowIso()
 
-      val storedPdfPath =
-        if fileName.toLowerCase.endsWith(".pdf") then
-          val target = pdfArchiveDir.resolve(s"$paperId.pdf")
-          try
-            Files.createDirectories(pdfArchiveDir)
-            Files.write(target, content)
-            target.toAbsolutePath.toString
-          catch case _: Exception => existing.map(_.localPdfPath).getOrElse("")
-        else existing.map(_.localPdfPath).getOrElse("")
-
       val resolvedHtmlUrl = arxivHtmlResolver
         .resolveHtmlUrl(
           sourceId = if resolved.sourceId.nonEmpty then resolved.sourceId else doc.documentId,
@@ -94,7 +86,7 @@ final case class ResearchFellowApp(
         .orElse(existing.map(_.originalAbstract).filter(_.nonEmpty))
         .getOrElse("")
 
-      val basePaper = PreservedPaper(
+      val draftPaper = PreservedPaper(
         paperId = paperId,
         rqId = existing.map(_.rqId).getOrElse(""),
         intentId = existing.map(_.intentId).getOrElse(""),
@@ -124,10 +116,18 @@ final case class ResearchFellowApp(
         shelfStatus = shelfStatus,
         citationCheckedAt = if resolved.citationCount.isDefined then CitationDate.currentYearMonth() else "",
         questionLinks = existing.map(_.effectiveQuestionLinks).getOrElse(Nil),
-        localPdfPath = storedPdfPath,
+        localPdfPath = existing.map(_.localPdfPath).getOrElse(""),
         originalAbstract = extractedAbstract,
         labels = existing.map(_.labels).getOrElse(Nil)
       )
+
+      val storedPdfPath =
+        if fileName.toLowerCase.endsWith(".pdf") then
+          try PdfFileNamer.archiveUniquePdf(pdfArchiveDir, draftPaper, content).toAbsolutePath.toString
+          catch case _: Exception => draftPaper.localPdfPath
+        else draftPaper.localPdfPath
+
+      val basePaper = draftPaper.copy(localPdfPath = storedPdfPath)
 
       val paper = rqIdOpt.map(_.trim).filter(_.nonEmpty) match
         case Some(rid) =>
@@ -292,10 +292,11 @@ final case class ResearchFellowApp(
 
       val finalPaper =
         if autoDownloadPdfs && withCitations.pdfUrl.nonEmpty && withCitations.localPdfPath.isEmpty then
-          val targetPdf = pdfArchiveDir.resolve(s"$paperId.pdf")
-          PdfDownloader.downloadToFile(withCitations.pdfUrl, targetPdf) match
-            case Right(_) => withCitations.copy(localPdfPath = targetPdf.toAbsolutePath.toString)
-            case Left(_)  => withCitations
+          PdfDownloader.downloadBytes(withCitations.pdfUrl) match
+            case Right(bytes) =>
+              val savedPath = PdfFileNamer.archiveUniquePdf(pdfArchiveDir, withCitations, bytes)
+              withCitations.copy(localPdfPath = savedPath.toAbsolutePath.toString)
+            case Left(_) => withCitations
         else withCitations
 
       stateStore.savePreservedPapers(List(finalPaper))
@@ -353,17 +354,17 @@ final case class ResearchFellowApp(
     val entries               = BibDeskExporter.renderAll(papers, rqTitleById)
     BibDeskBridge.sendEntries(entries)
 
-  /** Download the paper's `pdfUrl` into `data/pdfs/<paperId>.pdf` and extract/cache text immediately. */
+  /** Download the paper's `pdfUrl` into `data/pdfs/연도_제1저자_핵심제목요약.pdf` (deduplicated) and extract/cache text immediately. */
   def downloadAndAttachPdf(paperId: String): Either[String, PreservedPaper] =
     for
       paper <- stateStore.getPreservedPaper(paperId).toRight(s"Paper '$paperId' not found on Paper Shelf")
       url   <- Option(paper.pdfUrl).map(_.trim).filter(_.nonEmpty).toRight("이 논문에 등록된 pdf_url이 없습니다.")
-      targetPath = pdfArchiveDir.resolve(s"$paperId.pdf")
-      bytes <- PdfDownloader.downloadToFile(url, targetPath)
-      extractedOpt = documentExtractor.extract(s"$paperId.pdf", bytes).toOption
+      bytes <- PdfDownloader.downloadBytes(url)
+      savedPath = PdfFileNamer.archiveUniquePdf(pdfArchiveDir, paper, bytes)
+      extractedOpt = documentExtractor.extract(savedPath.getFileName.toString, bytes).toOption
     yield
       val updated = paper.copy(
-        localPdfPath = targetPath.toAbsolutePath.toString,
+        localPdfPath = savedPath.toAbsolutePath.toString,
         extractedDocumentId = extractedOpt.map(_.documentId).orElse(paper.extractedDocumentId),
         extractedFileName = extractedOpt.map(_.fileName).orElse(paper.extractedFileName),
         originalAbstract =
@@ -373,6 +374,59 @@ final case class ResearchFellowApp(
       stateStore.savePreservedPapers(List(updated))
       syncBibFile()
       updated
+
+  /** Attach an uploaded PDF/document to an existing shelf paper, archiving PDF under `연도_제1저자_핵심제목요약.pdf` without duplicates. */
+  def attachUploadedDocumentToPaper(paperId: String, fileName: String, bytes: Array[Byte]): Either[String, PreservedPaper] =
+    for
+      paper <- stateStore.getPreservedPaper(paperId).toRight(s"Preserved paper '$paperId' not found")
+      doc   <- documentExtractor.extract(fileName, bytes)
+    yield
+      val archivedPath =
+        if fileName.toLowerCase.endsWith(".pdf") then
+          PdfFileNamer.archiveUniquePdf(pdfArchiveDir, paper, bytes).toAbsolutePath.toString
+        else paper.localPdfPath
+      val updated = paper.copy(
+        localPdfPath = archivedPath,
+        extractedDocumentId = Some(doc.documentId),
+        extractedFileName = Some(doc.fileName),
+        originalAbstract =
+          if paper.originalAbstract.nonEmpty then paper.originalAbstract
+          else DocumentTextNormalizer.extractAbstractFromDocument(doc).getOrElse("")
+      )
+      stateStore.savePreservedPapers(List(updated))
+      syncBibFile()
+      updated
+
+  /** Rename a paper's archived PDF in place if metadata changed (no duplicates). */
+  def normalizePdfNameForPaper(paperId: String): Option[PreservedPaper] =
+    stateStore.getPreservedPaper(paperId).map { paper =>
+      PdfFileNamer.normalizeExistingPdfPath(pdfArchiveDir, paper) match
+        case Some(newPath) if newPath.toAbsolutePath.toString != paper.localPdfPath =>
+          val updated = paper.copy(localPdfPath = newPath.toAbsolutePath.toString)
+          stateStore.savePreservedPapers(List(updated))
+          syncBibFile()
+          updated
+        case _ => paper
+    }
+
+  /** Migrate all archived PDFs on Paper Shelf to `연도_제1저자_핵심제목요약.pdf` (<= 50 chars) without duplicates. */
+  def normalizeAllArchivedPdfNames(): (Int, Int) =
+    val papers = stateStore.listPreservedPapers(500)
+    var renamedCount = 0
+    var totalArchived = 0
+    val updatedPapers = scala.collection.mutable.ListBuffer.empty[PreservedPaper]
+    for p <- papers do
+      PdfFileNamer.normalizeExistingPdfPath(pdfArchiveDir, p).foreach { newPath =>
+        totalArchived += 1
+        val absPath = newPath.toAbsolutePath.toString
+        if absPath != p.localPdfPath then
+          renamedCount += 1
+          updatedPapers += p.copy(localPdfPath = absPath)
+      }
+    if updatedPapers.nonEmpty then
+      stateStore.savePreservedPapers(updatedPapers.toList)
+      syncBibFile()
+    (renamedCount, totalArchived)
 
   /** Best-effort live citation count refresh via OpenAlex / Crossref / Semantic Scholar, recording YY.MM timestamp. */
   def refreshPaperCitationCountWithNote(paperId: String): Either[String, (PreservedPaper, String)] =
@@ -565,6 +619,390 @@ final case class ResearchFellowApp(
         )
         engine.start("m1_literature_discovery", inputs, modeOverride)
 
+  /**
+   * Merge an additional external LLM JSON response into an active `m1_literature_discovery` run
+   * currently paused at `review_literature_candidates`.
+   */
+  def mergeExternalLiteratureResponse(
+      runId: String,
+      rawJson: String,
+      sourceLabel: String = ""
+  ): Either[String, (WorkflowRunRecord, LiteratureMergeStats)] =
+    val parser = new M1LiteratureJsonParser()
+    for
+      run <- ledger.getRun(runId).toRight(s"Workflow run '$runId' not found")
+      _ <- Either.cond(
+        run.workflowId == "m1_literature_discovery" && run.status == RunStatus.AwaitingInteraction && run.currentStepId == "review_literature_candidates",
+        (),
+        s"현재 워크플로우 상태(${run.status.value}/${run.currentStepId})에서는 문헌 후보 병합을 수행할 수 없습니다."
+      )
+      existing <- run.context
+        .get("discovery_result")
+        .map(v => read[LiteratureDiscoveryResult](v))
+        .toRight("기존 문헌 탐색 결과(discovery_result)를 찾지 못했습니다.")
+      incoming <- parser.parseDiscoveryJson(rawJson, provider = if sourceLabel.trim.nonEmpty then sourceLabel.trim else "external_llm_json")
+    yield
+      val (merged, stats) = LiteratureCandidateMerger.merge(existing, incoming, sourceLabel)
+      val updatedRun = run.copy(
+        context = run.context + ("discovery_result" -> writeJs(merged)),
+        errorMessage = None,
+        updatedAt = LedgerStore.nowIso()
+      )
+      ledger.saveRun(updatedRun)
+      (updatedRun, stats)
+
+  /**
+   * Paste another external LLM JSON response directly for a Research Question's CurationIntent,
+   * creating a discovery run and jumping straight to `review_literature_candidates` (where more LLMs can also be merged).
+   */
+  def mergeAdditionalLiteratureResponseForIntent(
+      intentId: String,
+      rawJson: String,
+      sourceLabel: String = "",
+      targetPaperCount: Int = 12
+  ): Either[String, WorkflowRunRecord] =
+    for
+      started <- startLiteratureDiscoveryForIntent(intentId, targetPaperCount, Some(ExecutionMode.ExternalManual))
+      resumed <- engine.resumeWithExternalLlm(started.runId, rawJson)
+    yield
+      if sourceLabel.trim.nonEmpty && resumed.status == RunStatus.AwaitingInteraction then
+        resumed.context.get("discovery_result").map(v => read[LiteratureDiscoveryResult](v)) match
+          case Some(disc) =>
+            val tagged = disc.copy(
+              provider = sourceLabel.trim,
+              mergedSources = List(sourceLabel.trim),
+              papers = disc.papers.map(_.copy(recommendedBy = List(sourceLabel.trim)))
+            )
+            val saved = resumed.copy(context = resumed.context + ("discovery_result" -> writeJs(tagged)), updatedAt = LedgerStore.nowIso())
+            ledger.saveRun(saved)
+            saved
+          case None => resumed
+      else resumed
+
+  /** Re-render the `m1_literature_discovery` prompt for a run so the user can copy it into another external LLM. */
+  def renderDiscoveryPromptForRun(run: WorkflowRunRecord): Option[String] =
+    engine.llmTasks.get("discover_literature_candidates").flatMap { task =>
+      val promptInputs = task.inputMappings.flatMap { case (templateVar, stateKey) =>
+        run.context.get(stateKey).map(templateVar -> _)
+      }
+      if promptInputs.size == task.inputMappings.size then
+        promptRenderer.renderFile(task.promptPath, promptInputs).toOption
+      else None
+    }
+
+  /** Compute canonical paperId for a LiteratureCandidate to check whether it is already on the Paper Shelf. */
+  def canonicalPaperIdForCandidate(c: LiteratureCandidate): String =
+    val doiOpt   = CitationIdentifiers.extractDoi(s"${c.sourceId} ${c.abstractUrl} ${c.landingUrl}")
+    val arxivOpt = CitationIdentifiers.extractArxivId(s"${c.sourceId} ${c.abstractUrl} ${c.fullTextUrl} ${c.pdfUrl}")
+    val canonicalKey =
+      if doiOpt.isDefined then s"doi:${doiOpt.get.toLowerCase}"
+      else if arxivOpt.isDefined then s"arxiv:${arxivOpt.get.toLowerCase.replaceAll("v\\d+$", "")}"
+      else if c.sourceId.nonEmpty then c.sourceId.toLowerCase
+      else c.title.toLowerCase.replaceAll("""\s+""", " ").trim
+    ResearchFellowApp.deterministicId("paper", canonicalKey)
+
+  // --- Phase 1: 2-Pass Paper Reading & Evidence Investigation ---
+
+  private def loadPaperFullTextOrSummary(paper: PreservedPaper, maxChars: Int = 36000): String =
+    paper.extractedDocumentId
+      .flatMap(documentExtractor.loadCachedById)
+      .map(doc => DocumentTextNormalizer.renderPlainText(doc).take(maxChars))
+      .getOrElse {
+        List(
+          Some(s"Title: ${paper.title}"),
+          Option.when(paper.authors.nonEmpty)(s"Authors: ${paper.authors.mkString(", ")}"),
+          Option.when(paper.originalAbstract.nonEmpty)(s"\nAbstract:\n${paper.originalAbstract}"),
+          Option.when(paper.abstractOrSummary.nonEmpty)(s"\nSummary:\n${paper.abstractOrSummary}"),
+          Option.when(paper.quickTake.nonEmpty)(s"\nQuick Take:\n${paper.quickTake}")
+        ).flatten.mkString("\n")
+      }
+
+  /** Pass 1: Extract source-grounded reading questions & tentative answers for a shelf paper. */
+  def startPaperReadingPass1(
+      paperId: String,
+      rqIdOpt: Option[String] = None,
+      maxQuestions: Int = 6,
+      modeOverride: Option[ExecutionMode] = None
+  ): Either[String, WorkflowRunRecord] =
+    stateStore.getPreservedPaper(paperId) match
+      case None => Left(s"Paper '$paperId' not found on Paper Shelf")
+      case Some(paper) =>
+        val rqById = stateStore.listResearchQuestions(500).map(r => r.rqId -> r).toMap
+        val contextText = rqIdOpt.flatMap(rqById.get) match
+          case Some(rq) => s"${rq.title} — ${rq.question} (${rq.context})"
+          case None =>
+            val linked = paper.effectiveQuestionLinks.flatMap(l => rqById.get(l.rqId))
+            if linked.nonEmpty then linked.map(r => s"${r.title}: ${r.question}").mkString(" / ")
+            else "특정 연구질문 미지정 (논문 자체의 핵심 주장·방법·한계 중심 정독)"
+
+        val inputs = Map[String, ujson.Value](
+          "paper_id"         -> ujson.Str(paper.paperId),
+          "paper_title"      -> ujson.Str(paper.title),
+          "research_context" -> ujson.Str(contextText),
+          "source_text"      -> ujson.Str(loadPaperFullTextOrSummary(paper)),
+          "max_questions"    -> ujson.Num(maxQuestions.max(1).min(8))
+        )
+        engine.start("m1_paper_reading_summary", inputs, modeOverride)
+
+  /** Pass 2: Re-verify researcher-selected reading questions against full paper text without overwriting Pass 1. */
+  def startEvidenceInvestigationPass2(
+      paperId: String,
+      questionIds: List[String],
+      modeOverride: Option[ExecutionMode] = None
+  ): Either[String, WorkflowRunRecord] =
+    val cleanIds = questionIds.map(_.trim).filter(_.nonEmpty).distinct
+    if cleanIds.isEmpty then Left("2차 근거 검증을 수행할 정독 질문을 1개 이상 선택하세요.")
+    else
+      stateStore.getPreservedPaper(paperId) match
+        case None => Left(s"Paper '$paperId' not found on Paper Shelf")
+        case Some(paper) =>
+          val selected = stateStore.listReadingQuestionsForPaper(paperId).filter(q => cleanIds.contains(q.questionId))
+          if selected.isEmpty then Left("선택한 정독 질문을 찾지 못했습니다.")
+          else
+            val formattedQuestions = selected.map { q =>
+              val ev = if q.evidence.nonEmpty then q.evidence.mkString(" | ") else "없음"
+              s"""- question_id: ${q.questionId}
+                 |  question: ${q.question}
+                 |  tentative_answer: ${q.tentativeAnswer}
+                 |  pass1_evidence: $ev
+                 |  pass1_uncertainty: ${q.uncertainty}""".stripMargin
+            }.mkString("\n\n")
+
+            val inputs = Map[String, ujson.Value](
+              "paper_id"                -> ujson.Str(paper.paperId),
+              "paper_title"             -> ujson.Str(paper.title),
+              "selected_questions_text" -> ujson.Str(formattedQuestions),
+              "source_text"             -> ujson.Str(loadPaperFullTextOrSummary(paper))
+            )
+            engine.start("m1_evidence_investigation", inputs, modeOverride)
+
+  /** Promote selected Pass 1 / Pass 2 reading questions directly into lightweight curation approval. */
+  def startCurationFromReadingQuestions(
+      paperId: String,
+      questionIds: List[String]
+  ): Either[String, WorkflowRunRecord] =
+    val cleanIds = questionIds.map(_.trim).filter(_.nonEmpty).distinct
+    if cleanIds.isEmpty then Left("지식카드로 승격할 정독 질문을 1개 이상 선택하세요.")
+    else
+      stateStore.getPreservedPaper(paperId) match
+        case None => Left(s"Paper '$paperId' not found on Paper Shelf")
+        case Some(paper) =>
+          val questions    = stateStore.listReadingQuestionsForPaper(paperId).filter(q => cleanIds.contains(q.questionId))
+          val latestReview = stateStore.listEvidenceReviewsForPaper(paperId).groupBy(_.questionId).view.mapValues(_.head).toMap
+          if questions.isEmpty then Left("선택한 정독 질문을 찾지 못했습니다.")
+          else
+            val candidates = questions.take(5).zipWithIndex.map { case (q, idx) =>
+              val revOpt = latestReview.get(q.questionId)
+              val claim = revOpt.map(_.refinedAnswer).filter(_.nonEmpty).getOrElse(q.tentativeAnswer)
+              val combinedEvidence = (q.evidence ++ revOpt.map(_.additionalEvidence).getOrElse(Nil)).map(_.trim).filter(_.nonEmpty).distinct.take(5)
+              val limits = revOpt
+                .map(_.remainingUncertainty)
+                .filter(_.nonEmpty)
+                .orElse(Option(q.suggestedLimits).filter(_.nonEmpty))
+                .orElse(Option(q.uncertainty).filter(_.nonEmpty))
+                .getOrElse("원문에서 명시적 한계 미확인")
+              val warnings = scala.collection.mutable.ListBuffer.empty[String]
+              revOpt.foreach { r =>
+                if r.verdict == "contradicted" then warnings += "2차 원문 검증 결과 1차 잠정 답변이 반박됨(contradicted) — 수정 내용 확인 필수"
+                else if r.verdict == "insufficient" then warnings += "2차 원문 검증 결과 근거 불충분(insufficient) — 보류(hold) 권장"
+              }
+              val grounded = combinedEvidence.nonEmpty && !revOpt.exists(_.verdict == "insufficient")
+              CandidateCard(
+                candidateId = ResearchFellowApp.deterministicId("cand", s"$paperId|${q.questionId}|$idx"),
+                title = q.question.take(80),
+                claim = claim,
+                evidence = combinedEvidence,
+                labels = LabelNormalizer.normalizeList(q.suggestedLabels, maxCount = 5),
+                conditions = if q.suggestedConditions.nonEmpty then q.suggestedConditions else "논문 실험 조건 기준",
+                limits = limits,
+                groundedInSource = grounded,
+                warnings = warnings.toList,
+                sourceExcerpt = combinedEvidence.mkString("\n"),
+                sourceQuestionId = q.questionId
+              )
+            }
+
+            val inputs = Map[String, ujson.Value](
+              "paper_id"       -> ujson.Str(paper.paperId),
+              "document_title" -> ujson.Str(paper.title),
+              "source_kind"    -> ujson.Str(if paper.assetType == "paper" then "paper" else "technical_note"),
+              "candidates"     -> writeJs(candidates)
+            )
+            engine.start("m1_reading_knowledge_curation", inputs)
+
+  // --- Post-Hoc Knowledge Consolidation (Bottom-Up Max-5 Merging & Conflict Resolution) ---
+
+  def analyzeKnowledgeConsolidation(): ConsolidationReport =
+    KnowledgeConsolidator.analyze(
+      activeCards = cardStore.listActive(),
+      dismissedPairs = cardStore.listDismissedPairs(),
+      retriever = cardRetriever,
+      cacheEnvelope = consolidationCache.loadEnvelope()
+    )
+
+  /** Run bounded local LLM (Ollama) pairwise + bottom-up group semantic review and cache rationales. */
+  def runLocalSemanticConsolidation(forceRefresh: Boolean = false): Either[String, String] =
+    KnowledgeConsolidator
+      .runLocalSemanticReview(
+        activeCards = cardStore.listActive(),
+        dismissedPairs = cardStore.listDismissedPairs(),
+        retriever = cardRetriever,
+        cache = consolidationCache,
+        promptRenderer = promptRenderer,
+        llmClient = llmClient,
+        modelName = policy.ollama.model,
+        forceRefresh = forceRefresh
+      )
+      .map { case (newlyPairs, newlyGroups, totalPairs) =>
+        if totalPairs == 0 then "현재 의미 분석이 필요한 유사/충돌 후보 쌍이 없습니다."
+        else if newlyPairs == 0 && newlyGroups == 0 then
+          s"모든 후보 쌍(${totalPairs}건)과 통합 후보 그룹의 로컬 LLM(${policy.ollama.model}) 의미 분석이 이미 최신 캐시에 반영되어 있습니다."
+        else
+          s"로컬 LLM(${policy.ollama.model}) 분석 완료: 쌍 ${newlyPairs}건 · Bottom-Up 통합 그룹 ${newlyGroups}개 의미/대표 선정 이유를 반영했습니다."
+      }
+
+  /** Analyze one specific Bottom-Up group immediately via local LLM and cache the result. */
+  def analyzeSpecificConsolidationGroup(cardIds: List[String]): Either[String, String] =
+    val activeById = cardStore.listActive().map(c => c.cardId -> c).toMap
+    val cards      = cardIds.map(_.trim).distinct.flatMap(activeById.get)
+    KnowledgeConsolidator
+      .analyzeSpecificGroup(
+        cards = cards,
+        cache = consolidationCache,
+        promptRenderer = promptRenderer,
+        llmClient = llmClient,
+        modelName = policy.ollama.model
+      )
+      .map(cj => s"그룹(${cards.size}장) 로컬 LLM 분석 완료: '${cj.clusterTheme}'")
+
+  /**
+   * Fold secondary similar cards into one primary canonical card as append-only complementary sub-knowledge,
+   * optionally re-synthesizing the primary card's title/claim/conditions/limits + researcher note,
+   * then logically tombstone the folded cards (`merged_into:<primaryCardId>`).
+   */
+  def mergeSimilarCardsIntoPrimary(
+      primaryCardId: String,
+      mergedCardIds: List[String],
+      synthesizedTitle: String = "",
+      synthesizedClaim: String = "",
+      synthesizedConditions: String = "",
+      synthesizedLimits: String = "",
+      researcherNote: String = "",
+      memberRelations: Map[String, (String, String)] = Map.empty
+  ): Either[String, String] =
+    val activeById = cardStore.listActive().map(c => c.cardId -> c).toMap
+    val primaryOpt = activeById.get(primaryCardId.trim)
+    val others     = mergedCardIds.map(_.trim).filter(id => id.nonEmpty && id != primaryCardId.trim).distinct.flatMap(activeById.get)
+
+    primaryOpt match
+      case None => Left(s"대표 카드 '$primaryCardId'를 찾을 수 없습니다.")
+      case Some(primary) =>
+        if others.isEmpty then Left("대표 카드에 통합할 다른 카드를 1개 이상 선택하세요.")
+        else
+          val now = LedgerStore.nowIso()
+          for other <- others do
+            val (role, detail) = memberRelations.getOrElse(other.cardId, ("보강 근거", ""))
+            val reinf = CardReinforcement(
+              reinforcementId = ResearchFellowApp.deterministicId("reinf", s"${primary.cardId}|${other.cardId}|$now"),
+              paperId = other.paperId,
+              citation = other.citation,
+              claimNote = other.claim,
+              evidence = other.evidence,
+              sourceExcerpt = other.sourceExcerpt,
+              conditions = other.conditions,
+              limits = other.limits,
+              approvedAt = now,
+              relationRole = role.trim,
+              complementaryDetail = detail.trim,
+              embeddedCard = Some(EmbeddedSubCard.fromKnowledgeCard(other))
+            )
+            cardStore.appendReinforcement(primary.cardId, reinf)
+            // Preserve any prior reinforcements already attached to the folded card
+            for prior <- other.reinforcements do
+              cardStore.appendReinforcement(primary.cardId, prior)
+            cardStore.appendTombstone(CardTombstone.create(other.cardId, s"merged_into:${primary.cardId}", now))
+
+          val hasSynthesisEdit =
+            synthesizedTitle.trim.nonEmpty ||
+              synthesizedClaim.trim.nonEmpty ||
+              synthesizedConditions.trim.nonEmpty ||
+              synthesizedLimits.trim.nonEmpty ||
+              researcherNote.trim.nonEmpty
+
+          if hasSynthesisEdit then
+            cardStore.appendSynthesisUpdate(
+              targetCardId = primary.cardId,
+              title = if synthesizedTitle.trim.nonEmpty then synthesizedTitle.trim else primary.title,
+              claim = if synthesizedClaim.trim.nonEmpty then synthesizedClaim.trim else primary.claim,
+              conditions = if synthesizedConditions.trim.nonEmpty then synthesizedConditions.trim else primary.conditions,
+              limits = if synthesizedLimits.trim.nonEmpty then synthesizedLimits.trim else primary.limits,
+              researcherNote =
+                if researcherNote.trim.nonEmpty then researcherNote.trim
+                else primary.researcherNote,
+              updatedAt = now
+            )
+
+          ledger.recordPhenomenon(
+            io.researchfellow.engine.ledger.PhenomenonRecord(
+              id = ResearchFellowApp.deterministicId("ph", s"merge|${primary.cardId}|${others.map(_.cardId).mkString(",")}|$now"),
+              phenomenonType = "knowledge_update",
+              sourceActor = "researcher",
+              targetActors = List("m1", "m2"),
+              workflowRunId = "consolidation",
+              payload = ujson.Obj(
+                "action"          -> "consolidate_merge",
+                "primary_card_id" -> primary.cardId,
+                "final_title"     -> (if synthesizedTitle.trim.nonEmpty then synthesizedTitle.trim else primary.title),
+                "merged_card_ids" -> ujson.Arr.from(others.map(o => ujson.Str(o.cardId))),
+                "has_note"        -> researcherNote.trim.nonEmpty
+              ),
+              createdAt = now
+            )
+          )
+          Right(s"${others.size}장의 카드를 대표 카드 [${primary.cardId}]의 하부 보완 지식으로 통합했습니다.")
+
+  /** Append or update a researcher's conceptual memo on an approved knowledge card. */
+  def saveCardResearcherNote(cardId: String, note: String): Either[String, String] =
+    val active = cardStore.listActive()
+    if !active.exists(_.cardId == cardId.trim) then Left(s"승인 카드 '$cardId'를 찾을 수 없습니다.")
+    else
+      cardStore.appendResearcherNote(cardId.trim, note, LedgerStore.nowIso())
+      Right(s"[$cardId] 카드의 연구자 메모를 저장했습니다.")
+
+  /** Mark two approved cards as a documented conflict without overwriting or deleting either card. */
+  def markConflictBetweenCards(cardIdA: String, cardIdB: String, note: String = ""): Either[String, String] =
+    val activeById = cardStore.listActive().map(c => c.cardId -> c).toMap
+    if !activeById.contains(cardIdA) || !activeById.contains(cardIdB) || cardIdA == cardIdB then
+      Left("유효한 서로 다른 두 개의 승인 카드를 선택하세요.")
+    else
+      val now = LedgerStore.nowIso()
+      cardStore.appendConflictLink(cardIdA, cardIdB, note, now)
+      ledger.recordPhenomenon(
+        io.researchfellow.engine.ledger.PhenomenonRecord(
+          id = ResearchFellowApp.deterministicId("ph", s"conflict|$cardIdA|$cardIdB|$now"),
+          phenomenonType = "knowledge_update",
+          sourceActor = "researcher",
+          targetActors = List("m1", "m2"),
+          workflowRunId = "consolidation",
+          payload = ujson.Obj(
+            "action"    -> "mark_conflict",
+            "card_id_a" -> cardIdA,
+            "card_id_b" -> cardIdB,
+            "note"      -> note.trim
+          ),
+          createdAt = now
+        )
+      )
+      Right(s"[$cardIdA] ↔ [$cardIdB] 카드를 충돌(contested) 관계로 연결했습니다. (양쪽 카드 모두 보존됨)")
+
+  /** Dismiss a candidate pair from consolidation review (different contexts / not a duplicate or conflict). */
+  def dismissConsolidationPair(cardIdA: String, cardIdB: String, reason: String = ""): Either[String, String] =
+    if cardIdA.trim.isEmpty || cardIdB.trim.isEmpty || cardIdA == cardIdB then
+      Left("유효한 카드 쌍이 아닙니다.")
+    else
+      cardStore.appendPairDismissal(cardIdA.trim, cardIdB.trim, reason, LedgerStore.nowIso())
+      Right(s"[$cardIdA] ↔ [$cardIdB] 쌍을 정리 대상에서 제외했습니다.")
+
 object ResearchFellowApp:
   def bootstrap(
       projectRoot: Path,
@@ -595,9 +1033,23 @@ object ResearchFellowApp:
         .loadFile(specsDir.resolve("workflows/m1/paper_summary.yaml"))
         .left
         .map(errs => s"m1_paper_summary validation failed: ${errs.mkString("; ")}")
-      extractTask      <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/extract_knowledge_candidates.yaml"))
-      discoveryTask    <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/discover_literature_candidates.yaml"))
-      paperSummaryTask <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/summarize_paper.yaml"))
+      paperReadingWorkflow <- WorkflowLoader
+        .loadFile(specsDir.resolve("workflows/m1/paper_reading.yaml"))
+        .left
+        .map(errs => s"m1_paper_reading_summary validation failed: ${errs.mkString("; ")}")
+      evidenceInvWorkflow <- WorkflowLoader
+        .loadFile(specsDir.resolve("workflows/m1/evidence_investigation.yaml"))
+        .left
+        .map(errs => s"m1_evidence_investigation validation failed: ${errs.mkString("; ")}")
+      readingCurationWorkflow <- WorkflowLoader
+        .loadFile(specsDir.resolve("workflows/m1/reading_curation.yaml"))
+        .left
+        .map(errs => s"m1_reading_knowledge_curation validation failed: ${errs.mkString("; ")}")
+      extractTask         <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/extract_knowledge_candidates.yaml"))
+      discoveryTask       <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/discover_literature_candidates.yaml"))
+      paperSummaryTask    <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/summarize_paper.yaml"))
+      readingQuestionsTask <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/extract_reading_questions.yaml"))
+      evidenceInvTask     <- LlmTaskLoader.loadFile(specsDir.resolve("llm_tasks/investigate_reading_evidence.yaml"))
     yield
       val dbPath            = dataDir.resolve("research_fellow.db")
       val ledger            = new LedgerStore(dbPath)
@@ -612,22 +1064,27 @@ object ResearchFellowApp:
       )
       val citationLookup    = citationLookupOverride.getOrElse(new ScholarlyCitationLookupService())
       val embeddingClient   = embeddingClientOverride.getOrElse(new OllamaEmbeddingClient(policy.ollama))
-      val cardRetriever     = new SemanticCardRetriever(dataDir.resolve("card_embeddings_cache.json"), embeddingClient)
-      val renderer          = new PromptRenderer(projectRoot)
+      val cardRetriever      = new SemanticCardRetriever(dataDir.resolve("card_embeddings_cache.json"), embeddingClient)
+      val consolidationCache = new SemanticConsolidationCache(dataDir.resolve("consolidation_semantic_cache.json"))
+      val renderer           = new PromptRenderer(projectRoot)
       val llmClient         = llmClientOverride.getOrElse(new OllamaLlmClient(policy.ollama))
 
-      val m1CardParser    = new M1CandidateParser()
-      val m1LitParser     = new M1LiteratureJsonParser()
-      val m1SummaryParser = new M1PaperSummaryJsonParser()
+      val m1CardParser         = new M1CandidateParser()
+      val m1LitParser          = new M1LiteratureJsonParser()
+      val m1SummaryParser      = new M1PaperSummaryJsonParser()
+      val m1ReadingQParser     = new M1ReadingQuestionsJsonParser()
+      val m1EvidenceInvParser  = new M1EvidenceInvestigationJsonParser()
 
       val llmExecutor = new LlmTaskExecutor(
         renderer = renderer,
         policy = policy,
         client = llmClient,
         parsers = Map(
-          extractTask.parserId      -> m1CardParser,
-          discoveryTask.parserId    -> m1LitParser,
-          paperSummaryTask.parserId -> m1SummaryParser
+          extractTask.parserId          -> m1CardParser,
+          discoveryTask.parserId        -> m1LitParser,
+          paperSummaryTask.parserId     -> m1SummaryParser,
+          readingQuestionsTask.parserId -> m1ReadingQParser,
+          evidenceInvTask.parserId      -> m1EvidenceInvParser
         )
       )
 
@@ -642,19 +1099,28 @@ object ResearchFellowApp:
 
       val submitDecisionHandler = new CapabilityHandler:
         override def execute(ctx: StepExecutionContext): CapabilityResult =
-          val paperId    = ctx.state.get("paper_id").map(_.str).getOrElse("")
-          val title      = ctx.state.get("document_title").map(_.str).getOrElse("Untitled")
-          val candidates = ctx.state.get("candidates").map(v => read[List[CandidateCard]](v)).getOrElse(Nil)
-          val drId       = s"dr-${ctx.runId.stripPrefix("run-")}"
+          val paperId       = ctx.state.get("paper_id").map(_.str).getOrElse("")
+          val title         = ctx.state.get("document_title").map(_.str).getOrElse("Untitled")
+          val rawCandidates = ctx.state.get("candidates").map(v => read[List[CandidateCard]](v)).getOrElse(Nil)
+          val prepared = rawCandidates.map { c =>
+            if !c.groundedInSource then
+              c.copy(suggestedAction = "hold", assessmentReason = "원문 발췌 근거 미확인 — 보류 또는 원문 확인 권장")
+            else
+              c.copy(suggestedAction = "new", assessmentReason = "")
+          }
+          val drId = s"dr-${ctx.runId.stripPrefix("run-")}"
           val emitPayload = ujson.Obj(
             "decision_request_id" -> drId,
             "paper_id"            -> paperId,
             "document_title"      -> title,
-            "candidate_count"     -> candidates.size,
-            "candidate_ids"       -> ujson.Arr.from(candidates.map(c => ujson.Str(c.candidateId)))
+            "candidate_count"     -> prepared.size,
+            "candidate_ids"       -> ujson.Arr.from(prepared.map(c => ujson.Str(c.candidateId)))
           )
           CapabilityResult.Produced(
-            values = Map("decision_request_id" -> ujson.Str(drId)),
+            values = Map(
+              "decision_request_id" -> ujson.Str(drId),
+              "candidates"          -> writeJs(prepared)
+            ),
             emittedPayloads = Map("decision_request" -> emitPayload)
           )
 
@@ -684,15 +1150,20 @@ object ResearchFellowApp:
             case None =>
               PaperCitation(paperId = paperId, title = title)
 
+          val activeById   = cardStore.listActive().map(c => c.cardId -> c).toMap
           val decisionById = decisions.map(d => d.candidateId -> d).toMap
           val now          = LedgerStore.nowIso()
 
-          val approved = scala.collection.mutable.ListBuffer.empty[KnowledgeCard]
-          var rejected = 0
+          val approved       = scala.collection.mutable.ListBuffer.empty[KnowledgeCard]
+          val reinforcedIds  = scala.collection.mutable.ListBuffer.empty[String]
+          val conflictIds    = scala.collection.mutable.ListBuffer.empty[String]
+          val curatedQIds    = scala.collection.mutable.ListBuffer.empty[String]
+          var heldCount      = 0
+          var rejected       = 0
 
           for cand <- candidates do
             decisionById.get(cand.candidateId) match
-              case Some(dec) if dec.action.equalsIgnoreCase("approve") =>
+              case Some(dec) if dec.action.equalsIgnoreCase("approve") || dec.action.equalsIgnoreCase("new") =>
                 val finalTitle = dec.editedTitle.map(_.trim).filter(_.nonEmpty).getOrElse(cand.title)
                 val finalClaim = dec.editedClaim.map(_.trim).filter(_.nonEmpty).getOrElse(cand.claim)
                 val cardId     = deterministicId("kc", s"$paperId|$title|$finalTitle|$finalClaim")
@@ -711,33 +1182,98 @@ object ResearchFellowApp:
                   approvedAt = now,
                   paperId = boundPaperOpt.map(_.paperId).getOrElse(paperId),
                   citation = paperCitation,
-                  sourceExcerpt = cand.sourceExcerpt
+                  sourceExcerpt = cand.sourceExcerpt,
+                  status = "approved"
                 )
+                if cand.sourceQuestionId.nonEmpty then curatedQIds += cand.sourceQuestionId
+
+              case Some(dec) if dec.action.equalsIgnoreCase("reinforce") =>
+                val targetId = Option(dec.targetCardId).map(_.trim).filter(_.nonEmpty).getOrElse(cand.targetCardId)
+                if targetId.nonEmpty && activeById.contains(targetId) then
+                  val finalClaim = dec.editedClaim.map(_.trim).filter(_.nonEmpty).getOrElse(cand.claim)
+                  val reinf = CardReinforcement(
+                    reinforcementId = deterministicId("reinf", s"$targetId|$paperId|$finalClaim|$now"),
+                    paperId = boundPaperOpt.map(_.paperId).getOrElse(paperId),
+                    citation = paperCitation,
+                    claimNote = finalClaim,
+                    evidence = cand.evidence,
+                    sourceExcerpt = cand.sourceExcerpt,
+                    conditions = cand.conditions,
+                    limits = cand.limits,
+                    approvedAt = now
+                  )
+                  cardStore.appendReinforcement(targetId, reinf)
+                  reinforcedIds += targetId
+                  if cand.sourceQuestionId.nonEmpty then curatedQIds += cand.sourceQuestionId
+                else
+                  heldCount += 1
+
+              case Some(dec) if dec.action.equalsIgnoreCase("conflict") =>
+                val targetId   = Option(dec.targetCardId).map(_.trim).filter(_.nonEmpty).getOrElse(cand.targetCardId)
+                val finalTitle = dec.editedTitle.map(_.trim).filter(_.nonEmpty).getOrElse(cand.title)
+                val finalClaim = dec.editedClaim.map(_.trim).filter(_.nonEmpty).getOrElse(cand.claim)
+                val cardId     = deterministicId("kc", s"conflict|$paperId|$title|$finalTitle|$finalClaim")
+                approved += KnowledgeCard(
+                  cardId = cardId,
+                  title = finalTitle,
+                  claim = finalClaim,
+                  evidence = cand.evidence,
+                  labels = cand.labels,
+                  conditions = cand.conditions,
+                  limits = cand.limits,
+                  sourceTitle = boundPaperOpt.map(_.title).getOrElse(title),
+                  sourceKind = sourceKind,
+                  workflowRunId = ctx.runId,
+                  decisionRequestId = drId,
+                  approvedAt = now,
+                  paperId = boundPaperOpt.map(_.paperId).getOrElse(paperId),
+                  citation = paperCitation,
+                  sourceExcerpt = cand.sourceExcerpt,
+                  status = "contested",
+                  conflictsWithCardIds = Option(targetId).filter(_.nonEmpty).toList
+                )
+                conflictIds += cardId
+                if cand.sourceQuestionId.nonEmpty then curatedQIds += cand.sourceQuestionId
+
+              case Some(dec) if dec.action.equalsIgnoreCase("hold") =>
+                heldCount += 1
+
               case _ =>
                 rejected += 1
 
           val approvedList = approved.toList
           cardStore.appendApproved(approvedList)
+          if curatedQIds.nonEmpty then stateStore.markReadingQuestionsStatus(curatedQIds.toList, "curated")
 
-          val statusSummary = s"approved=${approvedList.size}, rejected=$rejected"
+          val statusSummary = s"approved=${approvedList.size}, reinforced=${reinforcedIds.size}, conflict=${conflictIds.size}, held=$heldCount, rejected=$rejected"
           val decisionPayload = ujson.Obj(
             "decision_request_id" -> drId,
             "paper_id"            -> paperId,
             "approved_card_ids"   -> ujson.Arr.from(approvedList.map(c => ujson.Str(c.cardId))),
+            "reinforced_card_ids" -> ujson.Arr.from(reinforcedIds.map(ujson.Str(_))),
+            "conflict_card_ids"   -> ujson.Arr.from(conflictIds.map(ujson.Str(_))),
+            "held_count"          -> heldCount,
             "rejected_count"      -> rejected
           )
           val knowledgeUpdatePayload = ujson.Obj(
-            "paper_id"          -> paperId,
-            "document_title"    -> boundPaperOpt.map(_.title).getOrElse(title),
-            "approved_count"    -> approvedList.size,
-            "approved_card_ids" -> ujson.Arr.from(approvedList.map(c => ujson.Str(c.cardId)))
+            "paper_id"            -> paperId,
+            "document_title"      -> boundPaperOpt.map(_.title).getOrElse(title),
+            "approved_count"      -> approvedList.size,
+            "approved_card_ids"   -> ujson.Arr.from(approvedList.map(c => ujson.Str(c.cardId))),
+            "reinforced_count"    -> reinforcedIds.size,
+            "reinforced_card_ids" -> ujson.Arr.from(reinforcedIds.map(ujson.Str(_))),
+            "conflict_count"      -> conflictIds.size,
+            "held_count"          -> heldCount
           )
 
           CapabilityResult.Produced(
             values = Map(
-              "approved_cards" -> writeJs(approvedList),
-              "rejected_count" -> ujson.Num(rejected),
-              "summary_status" -> ujson.Str(statusSummary)
+              "approved_cards"   -> writeJs(approvedList),
+              "rejected_count"   -> ujson.Num(rejected),
+              "reinforced_count" -> ujson.Num(reinforcedIds.size),
+              "conflict_count"   -> ujson.Num(conflictIds.size),
+              "held_count"       -> ujson.Num(heldCount),
+              "summary_status"   -> ujson.Str(statusSummary)
             ),
             emittedPayloads = Map(
               "decision"         -> decisionPayload,
@@ -925,13 +1461,13 @@ object ResearchFellowApp:
 
             val withLocalPdf =
               if autoDownloadPdfs && withCitations.pdfUrl.nonEmpty && withCitations.localPdfPath.isEmpty then
-                val targetPdf = pdfArchiveDir.resolve(s"$paperId.pdf")
-                PdfDownloader.downloadToFile(withCitations.pdfUrl, targetPdf) match
+                PdfDownloader.downloadBytes(withCitations.pdfUrl) match
                   case Right(bytes) =>
-                    val extractedOpt = documentExtractor.extract(s"$paperId.pdf", bytes).toOption
+                    val savedPath    = PdfFileNamer.archiveUniquePdf(pdfArchiveDir, withCitations, bytes)
+                    val extractedOpt = documentExtractor.extract(savedPath.getFileName.toString, bytes).toOption
                     val absFromPdf   = extractedOpt.flatMap(DocumentTextNormalizer.extractAbstractFromDocument)
                     withCitations.copy(
-                      localPdfPath = targetPdf.toAbsolutePath.toString,
+                      localPdfPath = savedPath.toAbsolutePath.toString,
                       extractedDocumentId = extractedOpt.map(_.documentId).orElse(withCitations.extractedDocumentId),
                       extractedFileName = extractedOpt.map(_.fileName).orElse(withCitations.extractedFileName),
                       originalAbstract =
@@ -1014,17 +1550,96 @@ object ResearchFellowApp:
                 )
               )
 
+      // --- Phase 1: 2-Pass Paper Reading & Evidence Investigation Capabilities ---
+
+      val commitReadingQuestionsHandler = new CapabilityHandler:
+        override def execute(ctx: StepExecutionContext): CapabilityResult =
+          val paperId = ctx.state.get("paper_id").map(_.str).getOrElse("")
+          val parsed  = read[List[ParsedReadingQuestion]](ctx.state("reading_questions_payload"))
+          val now     = LedgerStore.nowIso()
+          val records = parsed.zipWithIndex.map { case (q, idx) =>
+            ReadingQuestionRecord(
+              questionId = deterministicId("rqst", s"$paperId|${q.question}|$idx"),
+              paperId = paperId,
+              question = q.question,
+              tentativeAnswer = q.tentativeAnswer,
+              evidence = q.evidence,
+              uncertainty = q.uncertainty,
+              researchRelevance = q.researchRelevance,
+              suggestedLabels = q.suggestedLabels,
+              suggestedConditions = q.suggestedConditions,
+              suggestedLimits = q.suggestedLimits,
+              status = "open",
+              createdAt = now
+            )
+          }
+          stateStore.saveReadingQuestions(records)
+          CapabilityResult.Produced(
+            values = Map(
+              "saved_questions"      -> writeJs(records),
+              "saved_question_count" -> ujson.Num(records.size),
+              "summary_status"       -> ujson.Str(s"reading_questions_saved=${records.size}")
+            ),
+            emittedPayloads = Map(
+              "advice_report" -> ujson.Obj(
+                "paper_id"             -> paperId,
+                "saved_question_count" -> records.size,
+                "question_ids"         -> ujson.Arr.from(records.map(r => ujson.Str(r.questionId)))
+              )
+            )
+          )
+
+      val commitEvidenceReviewsHandler = new CapabilityHandler:
+        override def execute(ctx: StepExecutionContext): CapabilityResult =
+          val paperId = ctx.state.get("paper_id").map(_.str).getOrElse("")
+          val parsed  = read[List[ParsedEvidenceReview]](ctx.state("evidence_reviews_payload"))
+          val now     = LedgerStore.nowIso()
+          val records = parsed.zipWithIndex.map { case (r, idx) =>
+            EvidenceReviewRecord(
+              reviewId = deterministicId("evrev", s"$paperId|${r.questionId}|$now|$idx"),
+              questionId = r.questionId,
+              paperId = paperId,
+              verdict = r.verdict,
+              refinedAnswer = r.refinedAnswer,
+              additionalEvidence = r.additionalEvidence,
+              remainingUncertainty = r.remainingUncertainty,
+              createdAt = now
+            )
+          }
+          stateStore.saveEvidenceReviews(records)
+          // Mark reviewed questions as investigated WITHOUT overwriting first-pass text!
+          stateStore.markReadingQuestionsStatus(records.map(_.questionId), "investigated")
+          CapabilityResult.Produced(
+            values = Map(
+              "saved_reviews"      -> writeJs(records),
+              "saved_review_count" -> ujson.Num(records.size),
+              "summary_status"     -> ujson.Str(s"evidence_reviews_saved=${records.size}")
+            ),
+            emittedPayloads = Map(
+              "advice_report" -> ujson.Obj(
+                "paper_id"           -> paperId,
+                "saved_review_count" -> records.size,
+                "verdicts"           -> ujson.Obj.from(records.groupBy(_.verdict).view.mapValues(xs => ujson.Num(xs.size)))
+              )
+            )
+          )
+
       val engine = new WorkflowEngine(
         workflows = Map(
-          curationWorkflow.id     -> curationWorkflow,
-          rqIntakeWorkflow.id     -> rqIntakeWorkflow,
-          litDiscoveryWorkflow.id -> litDiscoveryWorkflow,
-          paperSummaryWorkflow.id -> paperSummaryWorkflow
+          curationWorkflow.id        -> curationWorkflow,
+          rqIntakeWorkflow.id        -> rqIntakeWorkflow,
+          litDiscoveryWorkflow.id    -> litDiscoveryWorkflow,
+          paperSummaryWorkflow.id    -> paperSummaryWorkflow,
+          paperReadingWorkflow.id    -> paperReadingWorkflow,
+          evidenceInvWorkflow.id     -> evidenceInvWorkflow,
+          readingCurationWorkflow.id -> readingCurationWorkflow
         ),
         llmTasks = Map(
-          extractTask.id      -> extractTask,
-          discoveryTask.id    -> discoveryTask,
-          paperSummaryTask.id -> paperSummaryTask
+          extractTask.id          -> extractTask,
+          discoveryTask.id        -> discoveryTask,
+          paperSummaryTask.id     -> paperSummaryTask,
+          readingQuestionsTask.id -> readingQuestionsTask,
+          evidenceInvTask.id      -> evidenceInvTask
         ),
         llmExecutor = llmExecutor,
         capabilities = Map(
@@ -1033,12 +1648,14 @@ object ResearchFellowApp:
           "inspect_research_question_context"   -> inspectRqContextHandler,
           "start_research_question_exploration" -> startRqExplorationHandler,
           "preserve_selected_papers"            -> preservePapersHandler,
-          "apply_paper_summary"                 -> applyPaperSummaryHandler
+          "apply_paper_summary"                 -> applyPaperSummaryHandler,
+          "commit_reading_questions"            -> commitReadingQuestionsHandler,
+          "commit_evidence_reviews"             -> commitEvidenceReviewsHandler
         ),
         ledger = ledger
       )
 
-      ResearchFellowApp(engine, ledger, cardStore, stateStore, documentExtractor, pdfArchiveDir, bibFilePath, arxivHtmlResolver, citationLookup, cardRetriever, policy, llmClient, providers, autoDownloadPdfs)
+      ResearchFellowApp(engine, ledger, cardStore, stateStore, documentExtractor, pdfArchiveDir, bibFilePath, arxivHtmlResolver, citationLookup, cardRetriever, policy, llmClient, providers, autoDownloadPdfs, renderer, consolidationCache)
 
   def deterministicId(prefix: String, seed: String): String =
     val digest = MessageDigest

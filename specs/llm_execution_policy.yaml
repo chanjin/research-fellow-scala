@@ -10,5 +10,8 @@ stages:
   document_curation: external_manual
   literature_discovery: external_manual
   paper_summary: external_manual
+  paper_reading: external_manual
+  evidence_investigation: external_manual
+  knowledge_consolidation: local
   short_classification: local
   label_generation: local

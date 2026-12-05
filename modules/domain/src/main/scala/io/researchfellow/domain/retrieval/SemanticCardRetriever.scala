@@ -142,13 +142,19 @@ class SemanticCardRetriever(
           else lexicalHits.take(topK).map(_.copy(method = "lexical_fallback"))
 
   private def cardEmbeddingText(card: KnowledgeCard): String =
-    List(
+    val subTexts = card.reinforcements.flatMap { r =>
+      r.embeddedCard match
+        case Some(sub) => List(sub.title, sub.claim, sub.labels.mkString(", "))
+        case None      => List(r.claimNote)
+    }
+    (List(
       card.title,
       card.claim,
       card.labels.mkString(", "),
       card.conditions,
-      card.limits
-    ).filter(_.nonEmpty).mkString("\n")
+      card.limits,
+      card.researcherNote
+    ) ++ subTexts).filter(_.nonEmpty).mkString("\n")
 
   private def cosineSimilarity(a: Array[Double], b: Array[Double]): Double =
     val len = math.min(a.length, b.length)

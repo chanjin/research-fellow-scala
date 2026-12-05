@@ -1,0 +1,23 @@
+task: ajd-llm-task/v0.1
+id: extract_reading_questions
+stage: paper_reading
+description: >
+  논문 원문을 1차 정독해 원문 근거(p.N/섹션)가 연결된 핵심 읽기 질문, 잠정 답변, 불확실성,
+  연구 맥락 관련성을 JSON으로 추출한다.
+prompt: prompts/m1_paper_reading_questions.j2
+inputs:
+  paper_title: paper_title
+  research_context: research_context
+  source_text: source_text
+  max_questions: max_questions
+execution:
+  policy_ref: llm_execution_policy.yaml
+  max_attempts: 3
+output:
+  format: json
+  parser: m1_reading_questions_json
+  validator: reading_questions
+  produces:
+    parsed: reading_questions_payload
+    raw: raw_llm_output
+    source: llm_source

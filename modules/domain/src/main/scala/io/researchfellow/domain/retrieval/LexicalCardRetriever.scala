@@ -14,10 +14,13 @@ object LexicalCardRetriever:
     else
       cards
         .flatMap { card =>
-          val titleTokens = card.title.toLowerCase
-          val labelTokens = card.labels.mkString(" ").toLowerCase
-          val claimTokens = card.claim.toLowerCase
-          val bodyTokens  = (card.evidence.mkString(" ") + " " + card.conditions + " " + card.limits).toLowerCase
+          val subTitles = card.reinforcements.flatMap(_.embeddedCard.map(_.title)).mkString(" ")
+          val subLabels = card.reinforcements.flatMap(_.embeddedCard.toList.flatMap(_.labels)).mkString(" ")
+          val subClaims = card.reinforcements.map(r => r.embeddedCard.map(_.claim).getOrElse(r.claimNote)).mkString(" ")
+          val titleTokens = s"${card.title} $subTitles".toLowerCase
+          val labelTokens = s"${card.labels.mkString(" ")} $subLabels".toLowerCase
+          val claimTokens = s"${card.claim} $subClaims".toLowerCase
+          val bodyTokens  = (card.evidence.mkString(" ") + " " + card.conditions + " " + card.limits + " " + card.researcherNote).toLowerCase
 
           val matched = scala.collection.mutable.ListBuffer.empty[String]
           var score   = 0
